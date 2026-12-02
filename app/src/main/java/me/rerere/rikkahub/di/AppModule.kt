@@ -155,6 +155,7 @@ val appModule = module {
             folderRepository = get(),
             backgroundShellManager = get(),
             syncMirror = get(),
+            draftStore = get(),
         )
     }
 
