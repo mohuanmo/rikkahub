@@ -133,6 +133,9 @@ internal class AgentLoop(
                     try {
                         val mark = firstChunk ?: TimeSource.Monotonic.markNow().also { firstChunk = it }
                         attempt = handler.handle(listOf(attempt), chunk).single()
+                        // 原始 provider chunk 的旁路钩子：TextDelta / ReasoningDelta 仍是服务端增量，
+                        // 不在这里聚合，也不把整段消息快照传出去。默认实现为空，不影响所有既有调用方。
+                        hooks.onStreamChunk(attempt, chunk)
                         preview(attempt.withStepStats(base, mark.elapsedNow()), newPartsFrom = base.parts.size)
                     } catch (e: CancellationException) {
                         throw e

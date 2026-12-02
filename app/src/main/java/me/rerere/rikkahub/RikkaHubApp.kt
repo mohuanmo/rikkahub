@@ -22,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import me.rerere.common.android.appTempFolder
@@ -37,6 +38,7 @@ import me.rerere.rikkahub.data.sync.RestoreFailedException
 import me.rerere.rikkahub.di.appModule
 import me.rerere.rikkahub.di.dataSourceModule
 import me.rerere.rikkahub.di.repositoryModule
+import me.rerere.rikkahub.di.syncModule
 import me.rerere.rikkahub.di.viewModelModule
 import me.rerere.rikkahub.service.MediaCreationService
 import me.rerere.rikkahub.service.WebServerService
@@ -60,8 +62,17 @@ const val MEDIA_CREATION_NOTIFICATION_CHANNEL_ID = "media_creation"
 const val MEMORY_DREAM_NOTIFICATION_CHANNEL_ID = "memory_dream"
 
 class RikkaHubApp : Application() {
+    override fun attachBaseContext(base: android.content.Context) {
+        super.attachBaseContext(base)
+        // 必须最先安装：覆盖备份恢复、Koin 初始化等 onCreate 早期崩溃
+        CrashHandler.install(base)
+    }
+
     override fun onCreate() {
         super.onCreate()
+        // 崩溃界面运行在独立进程：这里必须短路，绝不启动 Koin / 同步 / WebServer / 任何后台服务
+        if (CrashHandler.isCrashProcess(this)) return
+
         // Restore files and settings before eager Koin singletons or workers can access them.
         try {
             val restored = runBlocking(Dispatchers.IO) {
@@ -73,20 +84,20 @@ class RikkaHubApp : Application() {
         } catch (e: RestoreFailedException) {
             Log.e(TAG, "Backup restore rolled back", e)
             Toast.makeText(this, "备份恢复失败，已保留原数据。请重新导入备份。", Toast.LENGTH_LONG).show()
+        } catch (e: Throwable) {
+            // 备份恢复发生在 Koin 之前的启动早期，任何未预期异常都不能拖垮启动。
+            Log.e(TAG, "Backup restore failed unexpectedly", e)
         }
         startKoin {
             androidLogger()
             androidContext(this@RikkaHubApp)
             workManagerFactory()
-            modules(appModule, viewModelModule, dataSourceModule, repositoryModule)
+            modules(appModule, viewModelModule, dataSourceModule, repositoryModule, syncModule)
         }
         this.createNotificationChannel()
 
         // set cursor window size to 32MB
         DatabaseUtil.setCursorWindowSize(32 * 1024 * 1024)
-
-        // install crash handler
-        CrashHandler.install(this)
 
         // delete temp files
         deleteTempFiles()
@@ -111,6 +122,16 @@ class RikkaHubApp : Application() {
 
         // Start WebServer if enabled in settings
         startWebServerIfEnabled()
+
+        // Start LAN sync if enabled in settings (independent of WebServer).
+        // 同步是可选项，绝不能因为它的初始化异常拖垮整个 App 启动；放到后台并吞掉异常。
+        get<AppScope>().launch(Dispatchers.IO) {
+            runCatching {
+                get<me.rerere.rikkahub.data.sync.p2p.SyncController>().startIfEnabled()
+            }.onFailure {
+                Log.e(TAG, "start LAN sync failed", it)
+            }
+        }
 
         // Resume media generations interrupted by the last process death
         resumeMediaCreations()
@@ -258,6 +279,11 @@ class RikkaHubApp : Application() {
             }
         }
     }
+
+    /**
+     * 双设备同步的启动已迁移到 SyncController，由设置页开关和 App 启动共用，
+     * 保证开关即时生效且 start/stop 幂等（见 SyncController）。
+     */
 
     private fun createNotificationChannel() {
         val notificationManager = NotificationManagerCompat.from(this)

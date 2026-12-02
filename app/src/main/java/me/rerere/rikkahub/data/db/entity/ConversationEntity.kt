@@ -34,4 +34,8 @@ data class ConversationEntity(
     val folderId: String = "",
     @ColumnInfo("config", defaultValue = "")
     val config: String = "",
+    @ColumnInfo("title_at", defaultValue = "0")
+    val titleAt: Long = 0L,
+    @ColumnInfo("title_device", defaultValue = "")
+    val titleDevice: String = "",
 )

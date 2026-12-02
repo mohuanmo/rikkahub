@@ -86,6 +86,9 @@ data class Settings(
     val webServerLocalhostOnly: Boolean = false,
     val backupReminderConfig: BackupReminderConfig = BackupReminderConfig(),
     val sponsorAlertDismissedAt: Int = 0,
+    // 双设备局域网同步：默认全部关闭，保护隐私与兼容原版
+    val syncEnabled: Boolean = false,
+    val syncConfig: SyncConfig = SyncConfig(),
 ) {
     companion object {
         // 构造一个用于初始化的settings, 但它不能用于保存，防止使用初始值存储
@@ -100,6 +103,41 @@ data class NetworkSetting(
     val proxyUsername: String = "",
     val proxyPassword: String = "",
     val enableAutoRetry: Boolean = true,
+)
+
+/** 双设备同步角色：自动协商 / 固定主(A) / 固定备(B)。 */
+@Serializable
+enum class SyncRole {
+    @SerialName("auto")
+    AUTO,
+
+    @SerialName("primary")
+    PRIMARY,
+
+    @SerialName("secondary")
+    SECONDARY,
+}
+
+/**
+ * 双设备局域网同步配置。
+ *
+ * 沙箱内容默认禁止同步；开启必须二次确认（[sandboxConfirmed]），
+ * 且关闭时清零确认态，防止「关了再开」绕过确认。
+ */
+@Serializable
+data class SyncConfig(
+    val role: SyncRole = SyncRole.AUTO,
+    val deviceName: String = "",
+    val peerName: String = "",
+    val port: Int = 8090,
+    val sandboxSyncEnabled: Boolean = false,
+    val sandboxConfirmed: Boolean = false,
+    // 沙箱优先安装到外部目录；false 表示使用内部 filesDir
+    val preferExternalWorkspace: Boolean = false,
+    val externalWorkspacePath: String = "",
+    // 心跳差异化超时（秒）：备设备超时更长，防网络抖动误判双主
+    val heartbeatTimeoutPrimarySec: Int = 6,
+    val heartbeatTimeoutSecondarySec: Int = 8,
 )
 
 @Serializable

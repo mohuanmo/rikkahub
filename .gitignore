@@ -11,3 +11,11 @@ local.properties
 .cursor
 .history
 .kotlin
+# 本地构建/验证临时产物（不进仓库）
+/build_*.sh
+/build_*.log
+/check_*.sh
+/test_sync_fix.sh
+/sync_test/
+# 签名私钥：绝不入库，CI 走 Secrets
+/rikkahub-release.jks

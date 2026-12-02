@@ -1,0 +1,555 @@
+package me.rerere.rikkahub.data.sync.p2p
+
+import android.util.Log
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toInstant
+import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.db.dao.ConversationDAO
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.utils.JsonInstant
+import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.uuid.Uuid
+
+private const val TAG = "SyncMergeService"
+
+/** 对话摘要（§5.2 阶段一：只传 id/名称/时间戳/指纹/体量，不传正文） */
+@Serializable
+data class ConversationSummaryDto(
+    val id: String,
+    val title: String,
+    val updateAt: Long,
+    val createAt: Long,
+    val fingerprint: String,
+    val nodeCount: Int,
+    val totalBytes: Long,
+    // 新增三段指纹用于对账归因；缺省时用总指纹兜底，兼容旧包
+    val metaFingerprint: String = "",
+    val contentFingerprint: String = "",
+    val selectionFingerprint: String = "",
+)
+
+@Serializable
+data class ConversationMetaDto(
+    val id: String,
+    val assistantId: String,
+    val title: String,
+    val createAt: Long,
+    val updateAt: Long,
+    val isPinned: Boolean,
+    val customSystemPrompt: String,
+    val chatSuggestions: String,
+    val modeInjectionIds: String,
+    val lorebookIds: String,
+    val workspaceCwd: String,
+    val folderId: String,
+    val config: String,
+    val deviceName: String = "",
+    val fingerprint: String = "",
+    val titleAt: Long = 0L,
+    val titleDevice: String = "",
+)
+
+@Serializable
+data class NodeDto(
+    val id: String,
+    val selectIndex: Int,
+    val messagesJson: String,
+    val selectAt: Long = 0L,
+    val selectDevice: String = "",
+)
+
+/** 对话的一个分块：元数据 + 部分节点；chunkCount 为总分块数 */
+@Serializable
+data class ConversationChunkDto(
+    val meta: ConversationMetaDto,
+    val nodes: List<NodeDto>,
+    val chunkIndex: Int,
+    val chunkCount: Int,
+)
+
+@Serializable
+enum class DiffKindDto { MISSING_ON_PEER, MISSING_ON_SELF, CONTENT_DIFF, META_DIFF, SELECTION_DIFF, IN_SYNC }
+
+@Serializable
+data class ConversationDiffDto(
+    val conversationId: String,
+    val title: String,
+    val kind: DiffKindDto,
+    val updateAt: Long,
+    val nodeCount: Int,
+    val totalBytes: Long,
+)
+
+/** 段落级摘要：只比指纹，不传正文 */
+@Serializable
+data class NodeSummaryDto(
+    val id: String,
+    val fingerprint: String,
+    val messageCount: Int,
+    val latestAt: Long,
+    val selectIndex: Int,
+    val selectionFingerprint: String = "",
+)
+
+/** 片段级摘要：只比指纹，不传正文 */
+@Serializable
+data class MessageSummaryDto(
+    val id: String,
+    val fingerprint: String,
+    val createdAt: Long,
+    val role: String,
+    val size: Int,
+)
+
+@Serializable
+data class NodeSummariesResponse(val summaries: List<NodeSummaryDto>)
+
+@Serializable
+data class MessageSummariesResponse(val summaries: List<MessageSummaryDto>)
+
+/** 只传一个段落，避免整份对话在链路里复制多份 */
+@Serializable
+data class NodePayloadDto(val meta: ConversationMetaDto, val node: NodeDto)
+
+/** 只传一条消息，用于锚点/流式片段级补全 */
+@Serializable
+data class MessagePayloadDto(
+    val meta: ConversationMetaDto,
+    val nodeId: String,
+    val messageJson: String,
+    val selectIndex: Int = 0,
+    val selectAt: Long = 0L,
+    val selectDevice: String = "",
+)
+
+@Serializable
+data class MergeAck(val ok: Boolean, val fingerprint: String, val merged: Boolean, val message: String = "")
+
+/**
+ * 对话合并服务：摘要、差异、分块传输、幂等合并、流式增量落库。
+ * Web API 与 SyncClient 共用。
+ */
+class SyncMergeService(
+    private val conversationDAO: ConversationDAO,
+    private val conversationRepo: ConversationRepository,
+    private val settingsStore: SettingsStore,
+    private val status: SyncStatus,
+) {
+    private fun selfName(): String {
+        val cfg = settingsStore.settingsFlow.value.syncConfig
+        return cfg.deviceName.ifBlank { android.os.Build.MODEL }
+    }
+
+    /** 本机全部对话摘要（体积极小） */
+    suspend fun localSummaries(): List<ConversationSummaryDto> = runCatching {
+        conversationDAO.getAllIds().mapNotNull { id ->
+            runCatching {
+                val conv = conversationRepo.getConversationById(Uuid.parse(id)) ?: return@mapNotNull null
+                ConversationSummaryDto(
+                    id = conv.id.toString(),
+                    title = conv.title,
+                    updateAt = conv.updateAt.toEpochMilli(),
+                    createAt = conv.createAt.toEpochMilli(),
+                    fingerprint = ConversationMergeEngine.fingerprint(conv),
+                    nodeCount = conv.messageNodes.size,
+                    totalBytes = conv.messageNodes.sumOf { node ->
+                        node.messages.sumOf { JsonInstant.encodeToString(it).length }.toLong()
+                    },
+                    metaFingerprint = ConversationMergeEngine.metadataFingerprint(conv),
+                    contentFingerprint = ConversationMergeEngine.contentFingerprint(conv),
+                    selectionFingerprint = ConversationMergeEngine.selectionFingerprint(conv),
+                )
+            }.onFailure { Log.w(TAG, "summary failed for $id", it) }.getOrNull()
+        }
+    }.onFailure { Log.e(TAG, "localSummaries failed", it) }.getOrDefault(emptyList())
+
+    /**
+     * 对端把它的摘要发来，本机算出差异。视角：以本机为 SELF。
+     * - MISSING_ON_SELF：对端有、本机没有 → 本机需要拉取对端详情
+     * - MISSING_ON_PEER：本机有、对端没有 → 本机需要推送给对端
+     */
+    suspend fun diffWithRemote(remote: List<ConversationSummaryDto>): List<ConversationDiffDto> {
+        val local = localSummaries().associateBy { it.id }
+        val remoteMap = remote.associateBy { it.id }
+        val diffs = mutableListOf<ConversationDiffDto>()
+
+        // 对端独有 / 双方都有但指纹不同
+        remoteMap.forEach { (id, r) ->
+            val l = local[id]
+            val kind = when {
+                l == null -> DiffKindDto.MISSING_ON_SELF
+                l.fingerprint == r.fingerprint -> DiffKindDto.IN_SYNC
+                // 旧包没有分段指纹，仍按内容差异处理
+                r.metaFingerprint.isEmpty() || r.contentFingerprint.isEmpty() || r.selectionFingerprint.isEmpty() ->
+                    DiffKindDto.CONTENT_DIFF
+                l.contentFingerprint != r.contentFingerprint -> DiffKindDto.CONTENT_DIFF
+                l.metaFingerprint != r.metaFingerprint -> DiffKindDto.META_DIFF
+                l.selectionFingerprint != r.selectionFingerprint -> DiffKindDto.SELECTION_DIFF
+                else -> DiffKindDto.CONTENT_DIFF
+            }
+            diffs += r.toDiff(kind)
+        }
+        // 本机独有
+        local.forEach { (id, l) ->
+            if (id !in remoteMap) diffs += l.toDiff(DiffKindDto.MISSING_ON_PEER)
+        }
+        return diffs
+    }
+
+    /** 本机摘要与对端摘要比对（本机视角），供 SyncClient 决定拉取/推送 */
+    suspend fun classify(remote: List<ConversationSummaryDto>): SyncClassification {
+        val diffs = diffWithRemote(remote)
+        val local = localSummaries().associateBy { it.id }
+        val remoteMap = remote.associateBy { it.id }
+        return SyncClassification(
+            pullIds = diffs.filter {
+                it.kind == DiffKindDto.MISSING_ON_SELF ||
+                    it.kind == DiffKindDto.CONTENT_DIFF ||
+                    it.kind == DiffKindDto.META_DIFF ||
+                    it.kind == DiffKindDto.SELECTION_DIFF
+            }.map { it.conversationId },
+            pushIds = diffs.filter {
+                it.kind == DiffKindDto.MISSING_ON_PEER || it.kind == DiffKindDto.CONTENT_DIFF
+            }.map { it.conversationId },
+            fingerprintOf = local.mapValues { it.value.fingerprint } + remoteMap.mapValues { it.value.fingerprint },
+        )
+    }
+
+    data class SyncClassification(
+        val pullIds: List<String>,
+        val pushIds: List<String>,
+        val fingerprintOf: Map<String, String>,
+    )
+
+    /** 取本机某对话的一个分块（按 node 分批，默认每批 50 节点） */
+    suspend fun chunkOf(id: String, chunkIndex: Int, chunkSize: Int = 50): ConversationChunkDto? = runCatching {
+        val conv = conversationRepo.getConversationById(Uuid.parse(id)) ?: return@runCatching null
+        val meta = conv.toMeta(selfName())
+        val nodeChunks = conv.tailFirstNodes().chunked(chunkSize)
+        if (nodeChunks.isEmpty()) {
+            ConversationChunkDto(meta, emptyList(), 0, 1)
+        } else {
+            val idx = chunkIndex.coerceIn(0, nodeChunks.lastIndex)
+            ConversationChunkDto(
+                meta = meta,
+                nodes = nodeChunks[idx].map { it.toDto() },
+                chunkIndex = idx,
+                chunkCount = nodeChunks.size,
+            )
+        }
+    }.onFailure { Log.w(TAG, "chunkOf failed for $id", it) }.getOrNull()
+
+    /** 单条对话要传几个分块（客户端先问这个再逐块拉） */
+    suspend fun chunkCountOf(id: String, chunkSize: Int = 50): Int = runCatching {
+        val conv = conversationRepo.getConversationById(Uuid.parse(id)) ?: return@runCatching 0
+        maxOf(1, (conv.messageNodes.size + chunkSize - 1) / chunkSize)
+    }.getOrDefault(0)
+
+    /** 段落级摘要：供客户端判断哪些 node 真正不同，一致就停 */
+    suspend fun nodeSummaries(id: String): NodeSummariesResponse = runCatching {
+        val conv = conversationRepo.getConversationById(Uuid.parse(id))
+        NodeSummariesResponse(
+            conv?.tailFirstNodes()?.map { node ->
+                NodeSummaryDto(
+                    id = node.id.toString(),
+                    fingerprint = ConversationMergeEngine.fingerprint(node),
+                    messageCount = node.messages.size,
+                    latestAt = node.latestAt(),
+                    selectIndex = node.selectIndex,
+                    selectionFingerprint = ConversationMergeEngine.selectionFingerprint(node),
+                )
+            }.orEmpty()
+        )
+    }.onFailure { Log.w(TAG, "nodeSummaries failed for $id", it) }
+        .getOrDefault(NodeSummariesResponse(emptyList()))
+
+    /** 片段级摘要：只在段落不同时才调用，避免首轮拉全量正文 */
+    suspend fun messageSummaries(id: String, nodeId: String): MessageSummariesResponse = runCatching {
+        val conv = conversationRepo.getConversationById(Uuid.parse(id))
+        val node = conv?.messageNodes?.firstOrNull { it.id.toString() == nodeId }
+        MessageSummariesResponse(
+            node?.messages?.sortedByDescending { it.createdAt.toEpochMilli() }?.map { msg ->
+                MessageSummaryDto(
+                    id = msg.id.toString(),
+                    fingerprint = ConversationMergeEngine.fingerprint(msg),
+                    createdAt = msg.createdAt.toEpochMilli(),
+                    role = msg.role.name,
+                    size = JsonInstant.encodeToString(msg.parts).length,
+                )
+            }.orEmpty()
+        )
+    }.onFailure { Log.w(TAG, "messageSummaries failed for $id/$nodeId", it) }
+        .getOrDefault(MessageSummariesResponse(emptyList()))
+
+    /** 只取会话元数据，用于修复“仅标题/配置不同”的轻量对账 */
+    suspend fun metaPayload(id: String): ConversationMetaDto? = runCatching {
+        val conv = conversationRepo.getConversationById(Uuid.parse(id)) ?: return@runCatching null
+        conv.toMeta(selfName())
+    }.getOrNull()
+
+    /** 应用对端元数据：走合并引擎的 LWW 裁决，只更新真正更新的字段 */
+    suspend fun applyMetaPayload(meta: ConversationMetaDto, senderName: String): MergeAck = runCatching {
+        val remote = meta.copy(deviceName = senderName).toConversation(emptyList())
+        val local = conversationRepo.getConversationById(Uuid.parse(meta.id))
+        val merged = if (local == null) {
+            conversationRepo.insertConversation(remote)
+            remote
+        } else {
+            val result = ConversationMergeEngine.merge(local, remote, selfName(), senderName)
+            if (result.changed) conversationRepo.updateConversation(result.conversation)
+            result.conversation
+        }
+        MergeAck(true, ConversationMergeEngine.fingerprint(merged), true, "meta-merged")
+    }.onFailure { Log.w(TAG, "applyMetaPayload failed", it) }
+        .getOrDefault(MergeAck(false, "", false, "meta merge failed"))
+
+    /** 只取一个段落的完整内容；调用方已确认该段落不一致 */
+    suspend fun nodePayload(id: String, nodeId: String): NodePayloadDto? = runCatching {
+        val conv = conversationRepo.getConversationById(Uuid.parse(id)) ?: return@runCatching null
+        val node = conv.tailFirstNodes().firstOrNull { it.id.toString() == nodeId } ?: return@runCatching null
+        NodePayloadDto(conv.toMeta(selfName()), node.toDto())
+    }.onFailure { Log.w(TAG, "nodePayload failed for $id/$nodeId", it) }.getOrNull()
+
+    /** 只取一条消息；用于锚点用户消息与流式片段补全 */
+    suspend fun messagePayload(id: String, nodeId: String, messageId: String): MessagePayloadDto? = runCatching {
+        val conv = conversationRepo.getConversationById(Uuid.parse(id)) ?: return@runCatching null
+        val node = conv.messageNodes.firstOrNull { it.id.toString() == nodeId } ?: return@runCatching null
+        val msg = node.messages.firstOrNull { it.id.toString() == messageId } ?: return@runCatching null
+        MessagePayloadDto(
+            meta = conv.toMeta(selfName()),
+            nodeId = nodeId,
+            messageJson = JsonInstant.encodeToString(msg),
+            selectIndex = node.selectIndex,
+            selectAt = node.selectAt,
+            selectDevice = node.selectDevice,
+        )
+    }.onFailure { Log.w(TAG, "messagePayload failed for $id/$nodeId/$messageId", it) }.getOrNull()
+
+    /** 合并单个段落：ConversationMergeEngine 按 node id 并集，本地其他段落不会被覆盖 */
+    suspend fun applyNodePayload(payload: NodePayloadDto, senderName: String): MergeAck = runCatching {
+        val remote = payload.meta.copy(deviceName = senderName).toConversation(listOf(payload.node))
+        val local = conversationRepo.getConversationById(Uuid.parse(payload.meta.id))
+        val merged = if (local == null) {
+            conversationRepo.insertConversation(remote)
+            remote
+        } else {
+            val result = ConversationMergeEngine.merge(local, remote, selfName(), senderName)
+            if (result.changed) conversationRepo.updateConversation(result.conversation)
+            result.conversation
+        }
+        status.update { s -> s.copy(stats = s.stats.copy(chunksTransferred = s.stats.chunksTransferred + 1)) }
+        MergeAck(true, ConversationMergeEngine.fingerprint(merged), true, "node-merged")
+    }.onFailure { Log.w(TAG, "applyNodePayload failed", it) }
+        .getOrDefault(MergeAck(false, "", false, "node merge failed"))
+
+    /** 合并单条消息：先并入本地同 node 的消息集合，再走幂等合并引擎 */
+    suspend fun applyMessagePayload(payload: MessagePayloadDto, senderName: String): MergeAck = runCatching {
+        val local = conversationRepo.getConversationById(Uuid.parse(payload.meta.id))
+        val existingNode = local?.messageNodes?.firstOrNull { it.id.toString() == payload.nodeId }
+        val msg = JsonInstant.decodeFromString<UIMessage>(payload.messageJson)
+        val messages = existingNode?.messages?.toMutableList() ?: mutableListOf()
+        val idx = messages.indexOfFirst { it.id == msg.id }
+        if (idx >= 0) {
+            // 对账拉取会带 A 端原始 content:// 图片 url；B 端已存的 data URI 更可移植。
+            // 正文/图片取并集择优：正文先到图片后到能补图，data URI 不被 content:// 覆盖。
+            messages[idx] = ConversationMergeEngine.mergeUserMessageParts(messages[idx], msg)
+        } else messages.add(msg)
+        val remoteNode = MessageNode(
+            id = Uuid.parse(payload.nodeId),
+            selectIndex = payload.selectIndex,
+            messages = messages,
+            selectAt = payload.selectAt,
+            selectDevice = payload.selectDevice.ifBlank { senderName },
+        )
+        val remoteNodeDto = NodeDto(
+            id = remoteNode.id.toString(),
+            selectIndex = remoteNode.selectIndex,
+            messagesJson = JsonInstant.encodeToString(remoteNode.messages),
+            selectAt = remoteNode.selectAt,
+            selectDevice = remoteNode.selectDevice,
+        )
+        val remote = payload.meta.copy(deviceName = senderName).toConversation(listOf(remoteNodeDto))
+        val merged = if (local == null) {
+            conversationRepo.insertConversation(remote)
+            remote
+        } else {
+            val result = ConversationMergeEngine.merge(local, remote, selfName(), senderName)
+            if (result.changed) conversationRepo.updateConversation(result.conversation)
+            result.conversation
+        }
+        status.update { s -> s.copy(stats = s.stats.copy(chunksTransferred = s.stats.chunksTransferred + 1)) }
+        MergeAck(true, ConversationMergeEngine.fingerprint(merged), true, "message-merged")
+    }.onFailure { Log.w(TAG, "applyMessagePayload failed", it) }
+        .getOrDefault(MergeAck(false, "", false, "message merge failed"))
+
+    private data class PendingKey(val conversationId: String, val fingerprint: String)
+    private class Pending(val chunkCount: Int, val meta: ConversationMetaDto) {
+        val chunks = mutableMapOf<Int, List<NodeDto>>()
+        @Volatile var createdAt: Long = System.currentTimeMillis()
+    }
+    private val pending = ConcurrentHashMap<PendingKey, Pending>()
+
+    /**
+     * 接收一个分块；全部到齐后执行合并落库（§5.2 阶段三/四）。
+     * 用 (conversationId, fingerprint) 作为一次传输的 key，避免半截数据被误判为已同步。
+     */
+    suspend fun acceptChunk(chunk: ConversationChunkDto, senderName: String): MergeAck {
+        return try {
+            purgeStalePending()
+            val key = PendingKey(chunk.meta.id, chunk.meta.fingerprint)
+            val p = pending.getOrPut(key) { Pending(chunk.chunkCount, chunk.meta.copy(deviceName = senderName)) }
+            p.chunks[chunk.chunkIndex] = chunk.nodes
+            p.createdAt = System.currentTimeMillis()
+
+            if (p.chunks.size < p.chunkCount) {
+                MergeAck(true, chunk.meta.fingerprint, false, "chunk ${p.chunks.size}/${p.chunkCount}")
+            } else {
+                val allNodes = (0 until p.chunkCount).flatMap { p.chunks[it].orEmpty() }
+                val remote = p.meta.copy(deviceName = senderName).toConversation(allNodes)
+                pending.remove(key)
+
+                val local = conversationRepo.getConversationById(Uuid.parse(remote.id.toString()))
+                val merged = if (local == null) {
+                    conversationRepo.insertConversation(remote)
+                    remote
+                } else {
+                    val mergeResult = ConversationMergeEngine.merge(
+                        local = local, remote = remote,
+                        localDeviceName = selfName(), remoteDeviceName = senderName,
+                    )
+                    if (mergeResult.changed) conversationRepo.updateConversation(mergeResult.conversation)
+                    mergeResult.conversation
+                }
+
+                status.update { s ->
+                    s.copy(stats = s.stats.copy(
+                        conversationsMerged = s.stats.conversationsMerged + 1,
+                        chunksTransferred = s.stats.chunksTransferred + p.chunkCount,
+                        lastSyncAt = System.currentTimeMillis(),
+                    ))
+                }
+                MergeAck(true, ConversationMergeEngine.fingerprint(merged), true, "merged")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "acceptChunk failed", e)
+            MergeAck(false, "", false, e.message.orEmpty())
+        }
+    }
+
+    /**
+     * 流式增量：把对端 message_delta 应用到本地正在进行的会话（§5.1）。
+     * 用 nodeId+messageId 定位；同 id 消息原地替换文本，否则作为新分支加入并选中。
+     * 这里只改内存中的会话状态由上层通知；直接落库交给 finish 时的对账，避免与本地生成写冲突。
+     */
+    suspend fun applyStreamDelta(sessionId: String, messageId: String, delta: String): Boolean = runCatching {
+        val conv = conversationRepo.getConversationById(Uuid.parse(sessionId)) ?: return@runCatching false
+        val msgId = Uuid.parse(messageId)
+        // 找到含该 messageId 的节点，追加文本；找不到则跳过（会话可能尚未落库）
+        val updatedNodes = conv.messageNodes.map { node ->
+            val idx = node.messages.indexOfFirst { it.id == msgId }
+            if (idx < 0) return@map node
+            val old = node.messages[idx]
+            // SyncMirror 推送的是完整文本快照（toText()），替换第一个 Text part 内容；
+            // 没有 Text part 才追加，避免流式过程中文本无限累积。
+            val newParts = if (old.parts.any { it is me.rerere.ai.ui.UIMessagePart.Text }) {
+                old.parts.map { part ->
+                    if (part is me.rerere.ai.ui.UIMessagePart.Text) part.copy(text = delta) else part
+                }
+            } else {
+                old.parts + listOf(me.rerere.ai.ui.UIMessagePart.Text(delta))
+            }
+            val newMsg = old.copy(parts = newParts, finishedAt = null)
+            node.copy(messages = node.messages.toMutableList().also { it[idx] = newMsg })
+        }
+        if (updatedNodes != conv.messageNodes) {
+            conversationRepo.updateConversation(conv.copy(messageNodes = updatedNodes))
+            status.update { s ->
+                s.copy(stats = s.stats.copy(streamEventsPushed = s.stats.streamEventsPushed + 1))
+            }
+            true
+        } else false
+    }.onFailure { Log.w(TAG, "applyStreamDelta failed", it) }.getOrDefault(false)
+
+    /** 清理超时未完成的暂存分块（防内存泄漏） */
+    fun purgeStalePending(maxAgeMs: Long = 10 * 60 * 1000) {
+        val now = System.currentTimeMillis()
+        pending.entries.removeIf { now - it.value.createdAt > maxAgeMs }
+    }
+
+    private fun ConversationSummaryDto.toDiff(kind: DiffKindDto) = ConversationDiffDto(
+        conversationId = id, title = title, kind = kind, updateAt = updateAt,
+        nodeCount = nodeCount, totalBytes = totalBytes,
+    )
+
+    private fun Conversation.toMeta(device: String) = ConversationMetaDto(
+        id = id.toString(),
+        assistantId = assistantId.toString(),
+        title = title,
+        createAt = createAt.toEpochMilli(),
+        updateAt = updateAt.toEpochMilli(),
+        isPinned = isPinned,
+        customSystemPrompt = customSystemPrompt.orEmpty(),
+        chatSuggestions = JsonInstant.encodeToString(chatSuggestions),
+        modeInjectionIds = JsonInstant.encodeToString(modeInjectionIds),
+        lorebookIds = JsonInstant.encodeToString(lorebookIds),
+        workspaceCwd = workspaceCwd.orEmpty(),
+        folderId = folderId?.toString().orEmpty(),
+        config = config?.let { JsonInstant.encodeToString(it) }.orEmpty(),
+        deviceName = device,
+        fingerprint = ConversationMergeEngine.fingerprint(this),
+        titleAt = titleAt,
+        titleDevice = titleDevice,
+    )
+
+    private fun MessageNode.toDto() = NodeDto(
+        id = id.toString(),
+        selectIndex = selectIndex,
+        messagesJson = JsonInstant.encodeToString(messages),
+        selectAt = selectAt,
+        selectDevice = selectDevice,
+    )
+
+    private fun ConversationMetaDto.toConversation(nodes: List<NodeDto>) = Conversation(
+        id = Uuid.parse(id),
+        assistantId = Uuid.parse(assistantId),
+        title = title,
+        createAt = Instant.ofEpochMilli(createAt),
+        updateAt = Instant.ofEpochMilli(updateAt),
+        isPinned = isPinned,
+        customSystemPrompt = customSystemPrompt.ifEmpty { null },
+        chatSuggestions = JsonInstant.decodeFromString(chatSuggestions),
+        modeInjectionIds = JsonInstant.decodeFromString(modeInjectionIds),
+        lorebookIds = JsonInstant.decodeFromString(lorebookIds),
+        workspaceCwd = workspaceCwd.ifEmpty { null },
+        folderId = folderId.ifEmpty { null }?.let { Uuid.parse(it) },
+        config = config.ifEmpty { null }?.let { JsonInstant.decodeFromString(it) },
+        titleAt = titleAt,
+        titleDevice = titleDevice,
+        messageNodes = nodes.map { n ->
+            MessageNode(
+                id = Uuid.parse(n.id),
+                selectIndex = n.selectIndex,
+                messages = JsonInstant.decodeFromString<List<UIMessage>>(n.messagesJson),
+                selectAt = n.selectAt,
+                selectDevice = n.selectDevice.ifBlank { deviceName },
+            )
+        },
+    )
+}
+
+/** 大对话优先传最新尾部；合并引擎会再按消息时间正序排列，所以传输顺序不影响最终顺序 */
+private fun Conversation.tailFirstNodes(): List<MessageNode> =
+    messageNodes.sortedWith(compareByDescending<MessageNode> { it.latestAt() }.thenBy { it.id.toString() })
+
+private fun MessageNode.latestAt(): Long =
+    messages.maxOfOrNull { it.createdAt.toEpochMilli() } ?: 0L
+
+private fun LocalDateTime.toEpochMilli(): Long = toInstant(TimeZone.UTC).toEpochMilliseconds()

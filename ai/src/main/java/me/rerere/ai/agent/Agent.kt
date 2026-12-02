@@ -6,6 +6,7 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 
@@ -41,6 +42,15 @@ interface AgentHooks {
      * 适合 think 标签这类要边生成边展示、等这一步结束才真正处理的转换；[newPartsFrom] 的含义同 [finishStep]。
      */
     suspend fun previewStep(message: UIMessage, newPartsFrom: Int): UIMessage = message
+
+    /**
+     * Provider 返回原始流式增量时调用，默认无操作。
+     *
+     * 这里看到的是 provider 无关的统一 [StreamChunk]，其中 TextDelta / ReasoningDelta
+     * 就是服务端返回的 token/chunk 增量。调用方可以用它做旁路镜像；实现必须自行吞掉异常，
+     * 不能反压或中断主生成流程。
+     */
+    suspend fun onStreamChunk(message: UIMessage, chunk: StreamChunk) = Unit
 
     /**
      * 每一步生成结束、执行工具之前调用，返回值作为这一步的结果。

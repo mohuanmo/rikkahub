@@ -85,6 +85,24 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
         Edit.Content(current + separator + line.trimEnd('\n', '\r') + "\n")
     }
 
+    /** 同步落库：保留对端时间戳，避免同步一次就把更新时间刷成本机当前时间 */
+    suspend fun upsertSyncedFile(
+        assistantId: String,
+        path: String,
+        content: String,
+        updatedAt: Long,
+    ) {
+        val normalized = MemoryFile.normalizePath(path) ?: return
+        memoryDAO.upsertFile(
+            MemoryFileEntity(
+                assistantId = assistantId,
+                path = normalized,
+                content = content,
+                updatedAt = updatedAt,
+            )
+        )
+    }
+
     suspend fun deleteFile(
         assistantId: String,
         path: String,

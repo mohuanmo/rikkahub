@@ -10,8 +10,15 @@ interface MemoryConsolidationDAO {
     @Query("SELECT consolidated_at FROM memory_consolidation WHERE conversation_id = :conversationId")
     suspend fun getConsolidatedAt(conversationId: String): Long?
 
+    /** 全部整理进度，用于双设备同步：让对端知道哪些对话已经整理过，避免重复做梦 */
+    @Query("SELECT * FROM memory_consolidation")
+    suspend fun getAllProgress(): List<MemoryConsolidationEntity>
+
     @Upsert
     suspend fun upsert(entity: MemoryConsolidationEntity)
+
+    @Upsert
+    suspend fun upsertAll(entities: List<MemoryConsolidationEntity>)
 
     /** 上次整理之后又有更新的对话，最近更新的在前；是否真有新的轮次要读出消息才知道 */
     @Query(

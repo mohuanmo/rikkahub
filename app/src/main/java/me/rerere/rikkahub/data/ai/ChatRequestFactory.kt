@@ -19,6 +19,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.limitContext
@@ -130,6 +131,8 @@ class ChatRequestFactory(
      * 本轮交给 runAgent 的请求和钩子。[messages] 的最后一条是助手消息时从它继续，否则新建一条助手消息。
      * [processingStatus] 用来显示 OCR 这类输入转换的进度；[takePendingParts] 取出要在请求模型前写进助手消息的通知。
      * [pauseAfterTools] 在一批工具执行完之后调用，返回 true 时这次运行以 Paused 结束。
+     * [streamChunkObserver] 只在流式生成时收到 provider 原始 chunk 增量，供双设备同步旁路使用；
+     * 默认无操作，普通调用方不需要关心它。
      */
     fun createAgent(
         turn: ChatTurnContext,
@@ -137,6 +140,7 @@ class ChatRequestFactory(
         processingStatus: MutableStateFlow<String?>,
         takePendingParts: suspend () -> List<UIMessagePart> = { emptyList() },
         pauseAfterTools: (UIMessage) -> Boolean = { false },
+        streamChunkObserver: suspend (UIMessage, StreamChunk) -> Unit = { _, _ -> },
     ): Pair<AgentRequest, AgentHooks> {
         val request = AgentRequest(
             provider = usageRecorder.wrap(
@@ -170,6 +174,9 @@ class ChatRequestFactory(
             override suspend fun pendingParts() = takePendingParts()
 
             override suspend fun shouldPause(message: UIMessage) = pauseAfterTools(message)
+
+            override suspend fun onStreamChunk(message: UIMessage, chunk: StreamChunk) =
+                streamChunkObserver(message, chunk)
         }
         return request to hooks
     }

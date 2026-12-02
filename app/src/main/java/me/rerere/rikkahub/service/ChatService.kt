@@ -1,6 +1,11 @@
 package me.rerere.rikkahub.service
 
 import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.util.Base64
 import android.util.Log
 import androidx.annotation.StringRes
 import androidx.core.net.toUri
@@ -26,6 +31,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toInstant
+import kotlinx.datetime.toLocalDateTime
 import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.agent.RetryAttempt
@@ -34,6 +42,8 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.ui.StreamChunk
+import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -57,6 +67,7 @@ import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.bindConfig
 import me.rerere.rikkahub.data.model.cancelInterruptedTools
 import me.rerere.rikkahub.data.model.deleteMessage
@@ -81,6 +92,10 @@ import me.rerere.rikkahub.data.model.withoutConversationFields
 import me.rerere.rikkahub.data.model.withoutUnresumableToolCalls
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
+import me.rerere.rikkahub.data.sync.p2p.ConversationMergeEngine
+import me.rerere.rikkahub.data.sync.p2p.SyncMirror
+import me.rerere.rikkahub.data.sync.p2p.SyncPayloadCodec
+import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
 import java.net.ConnectException
@@ -88,12 +103,121 @@ import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatService"
+
+/** B 端去重与追加 token 的键：同一条助手消息的 thinking / answer 各自独立累计。 */
+private data class RemoteStreamKey(val messageId: Uuid, val eventType: String)
+
+/** B 端复用 StreamChunkHandler 时的状态键：同一条消息、同一个 streamId 共用一台状态机。 */
+private data class RemoteChunkKey(val messageId: Uuid, val streamId: String)
+
+/**
+ * 一条远端响应流的状态：handler 记录 part 下标，base 是当前累积出的助手消息。
+ * handler 有状态且非线程安全，必须与 base 配对缓存；换 streamId（重试）时整体丢弃重建。
+ */
+private class RemoteChunkState(
+    val handler: StreamChunkHandler,
+    var base: UIMessage,
+)
+
+/**
+ * A 端把 provider 的原始 StreamChunk 原样序列化，B 端复用同一个 StreamChunkHandler 按序喂入。
+ * 这样 B 端得到与 A 端逐字节一致的消息结构：文本、思考、工具、服务端工具全是原生 part，
+ * 顺序也天然是「消息→工具调用→消息」，无需任何伪文本重建，全程无感。
+ *
+ * wire 文本格式：`modelId<LF>chunkJson`。modelId 是 UUID（不含换行），chunkJson 是单行
+ * JSON（JsonInstant 未开 prettyPrint），按第一个换行拆分即安全。带上 modelId 是为了让
+ * B 端流式的助手消息能显示正确的模型名与头像——否则只有正文、缺「deepseek-flash」标签。
+ *
+ * StreamChunk 是 @Serializable sealed class（子类带 @SerialName），JsonInstant 已开启
+ * classDiscriminator 默认多态，可直接序列化/反序列化。
+ */
+internal fun StreamChunk.encodeForSync(modelId: String): String =
+    modelId + "\n" + JsonInstant.encodeToString(StreamChunk.serializer(), this)
+
+internal data class DecodedSyncChunk(val modelId: String?, val chunk: StreamChunk)
+
+/**
+ * 用户消息的图片同步前缀：把图片以 data URI 附在正文前面发给 B 端。
+ * B 端解析后构造原生 Image part（data: URI），显示（Coil）和发给模型（encodeBase64）
+ * 两条链路都能直接消费，等价于用户在 B 端自己拍的图。
+ */
+private const val USER_IMAGE_PREFIX = "UIMG:"
+private const val USER_IMAGE_SEP = '\u001e' // 多张图片之间分隔（正文用 \n 分隔）
+
+/** 同步图片压缩上限：最长边 1280、质量 80，避免 Base64 正文膨胀过大、占用资源。 */
+private const val SYNC_IMAGE_MAX_EDGE = 1280
+private const val SYNC_IMAGE_QUALITY = 80
+
+/**
+ * A 端把本地图片 uri 读成压缩后的 data URI。GIF/非图片原样跳过压缩，避免破坏动图。
+ * 返回 null 表示读取失败（该图片本次不同步，不影响正文）。
+ */
+private fun Application.localImageToDataUri(uriString: String): String? = runCatching {
+    val uri = uriString.toUri()
+    if (!uriString.startsWith("content") && !uriString.startsWith("file")) return null
+    val mime = contentResolver.getType(uri) ?: "image/jpeg"
+    if (mime == "image/gif") {
+        // GIF 保持原始字节，避免压缩破坏动画
+        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+        return "data:image/gif;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+    }
+    // 先采样得到尺寸，再按需缩小，控制内存与 wire 体积
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    val w = bounds.outWidth
+    val h = bounds.outHeight
+    if (w <= 0 || h <= 0) return null
+    var sample = 1
+    while (maxOf(w, h) / sample > SYNC_IMAGE_MAX_EDGE) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    val bitmap = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        ?: return null
+    val out = java.io.ByteArrayOutputStream()
+    bitmap.compress(Bitmap.CompressFormat.JPEG, SYNC_IMAGE_QUALITY, out)
+    bitmap.recycle()
+    "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+}.getOrNull()
+
+/**
+ * 把用户消息的正文 + 图片列表编码成 EVENT_USER 的 text。
+ * 无图片时退化为纯正文（兼容旧包与旧日志）；有图片时加前缀带 data URI 列表。
+ */
+internal fun encodeUserWire(text: String, imageDataUris: List<String>): String =
+    if (imageDataUris.isEmpty()) text
+    else USER_IMAGE_PREFIX + imageDataUris.joinToString(USER_IMAGE_SEP.toString()) + "\n" + text
+
+internal data class DecodedUserWire(val text: String, val imageDataUris: List<String>)
+
+internal fun decodeUserWire(text: String): DecodedUserWire {
+    if (!text.startsWith(USER_IMAGE_PREFIX)) return DecodedUserWire(text, emptyList())
+    val nl = text.indexOf('\n')
+    if (nl < 0) return DecodedUserWire(text, emptyList())
+    val imgs = text.substring(USER_IMAGE_PREFIX.length, nl)
+        .split(USER_IMAGE_SEP)
+        .filter { it.startsWith("data:image/") }
+    val body = text.substring(nl + 1)
+    return DecodedUserWire(body, imgs)
+}
+
+internal fun decodeSyncChunk(text: String): DecodedSyncChunk? {
+    val sep = text.indexOf('\n')
+    // sep==0 表示 modelId 为空（A 端消息没有模型），此时 chunk 仍必须解码，
+    // 否则这段模型输出会被整条丢弃。只有连分隔换行都没有才判定为格式错误。
+    if (sep < 0) return null
+    val modelId = text.substring(0, sep).takeIf { it.isNotBlank() }
+    val json = text.substring(sep + 1)
+    val chunk = runCatching { JsonInstant.decodeFromString<StreamChunk>(json) }.getOrNull()
+        ?: return null
+    return DecodedSyncChunk(modelId, chunk)
+}
 
 // 一轮回复里连续调用工具可以跑很久，每隔这么久把已经执行完的步骤落一次库
 private val TurnCheckpointInterval = 30.seconds
@@ -125,7 +249,12 @@ class ChatService(
     private val filesManager: FilesManager,
     private val folderRepository: FolderRepository,
     private val backgroundShellManager: BackgroundShellManager,
+    private val syncMirror: SyncMirror,
 ) {
+    /** 本地设备名，用于标题/分支选择的 LWW 平局裁决 */
+    private fun localDeviceName(): String =
+        settingsStore.settingsFlow.value.syncConfig.deviceName.ifBlank { Build.MODEL }
+
     /** 一次 agent 运行发给模型的消息，和回复要写进的节点 */
     private class ReplyTarget(val history: List<UIMessage>, val nodeId: Uuid) {
         /** 接着已有的助手消息写时是它的 id，新开回复时为空 */
@@ -178,6 +307,16 @@ class ChatService(
             }
         }
     }
+
+    /** 远程流式增量按 seq 幂等；同一 messageId 换 streamId（网络重试）时从新流重新累计。 */
+    private val remoteStreamLastSeq = ConcurrentHashMap<RemoteStreamKey, Long>()
+    private val remoteStreamActive = ConcurrentHashMap<RemoteStreamKey, String>()
+
+    /**
+     * B 端复用 StreamChunkHandler 还原 A 端消息的状态机：key=(messageId, streamId)。
+     * 收到原始 chunk 后按序喂给同一台 handler，得到与 A 端一致的消息结构（含真实工具 part）。
+     */
+    private val remoteChunkStates = ConcurrentHashMap<RemoteChunkKey, RemoteChunkState>()
 
     private val sessionManager = ConversationSessionManager(
         scope = appScope,
@@ -260,6 +399,492 @@ class ChatService(
     suspend fun getConversation(conversationId: Uuid): Conversation? =
         sessionManager.get(conversationId)?.takeIf { it.isInitialized }?.state?.value
             ?: conversationRepo.getConversationById(conversationId)
+
+    /**
+     * 双设备同步：把对端流式的助手消息文本快照应用到本地会话。
+     *
+     * - 同一助手同一对话但新消息 id 还没落库时，用 v2 payload 里的 nodeId/createdAt
+     *   先建一条临时助手消息，UI 立刻能看到流式文本；生成结束后的原文合并会覆盖它。
+     * - 会话已在内存中：走 [ConversationSession.tryUpdate] 改内存并 flush，遵守内存权威。
+     * - 会话未加载：直接改数据库，下次打开就是最新内容。
+     */
+    suspend fun applyRemoteMessageText(
+        conversationId: Uuid,
+        messageId: Uuid,
+        text: String,
+        nodeId: Uuid? = null,
+        createdAt: String? = null,
+    ): Boolean = runCatching {
+        val session = sessionManager.get(conversationId)
+        if (session != null && session.isInitialized) {
+            val changed = session.tryUpdate { conv ->
+                upsertRemoteMessage(conv, messageId, text, nodeId, createdAt)
+            }
+            if (changed != null) {
+                session.flush()
+                true
+            } else false
+        } else {
+            val conv = conversationRepo.getConversationById(conversationId) ?: return@runCatching false
+            val updated = upsertRemoteMessage(conv, messageId, text, nodeId, createdAt)
+                ?: return@runCatching false
+            conversationRepo.updateConversation(updated)
+            true
+        }
+    }.onFailure { Log.w(TAG, "applyRemoteMessageText failed", it) }.getOrDefault(false)
+
+    /**
+     * 返回 null 表示无法定位（老 payload 且 B 端还没有这条消息）。
+     * 已完成消息不再被流式快照回退，避免迟到的 delta 覆盖原文。
+     */
+    private fun upsertRemoteMessage(
+        conv: Conversation,
+        messageId: Uuid,
+        text: String,
+        nodeId: Uuid?,
+        createdAt: String?,
+    ): Conversation? {
+        val nodeIndex = conv.messageNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
+        if (nodeIndex >= 0) {
+            val node = conv.messageNodes[nodeIndex]
+            val mi = node.messages.indexOfFirst { it.id == messageId }
+            val old = node.messages[mi]
+            if (old.finishedAt != null) return conv
+            val parts = old.parts.map { part ->
+                if (part is UIMessagePart.Text) part.copy(text = text) else part
+            }.let { result ->
+                if (result.any { it is UIMessagePart.Text }) result
+                else result + UIMessagePart.Text(text)
+            }
+            val updated = old.copy(parts = parts, finishedAt = null)
+            val nodes = conv.messageNodes.toMutableList().also { nodes ->
+                nodes[nodeIndex] = node.copy(messages = node.messages.toMutableList().also { msgs ->
+                    msgs[mi] = updated
+                })
+            }
+            return conv.copy(
+                messageNodes = ConversationMergeEngine.sortedNodes(nodes),
+                updateAt = java.time.Instant.now(),
+            )
+        }
+
+        if (nodeId == null) return null
+        val provisional = UIMessage(
+            id = messageId,
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text(text)),
+            createdAt = parseRemoteCreatedAt(createdAt),
+            finishedAt = null,
+        )
+        val nodes = conv.messageNodes.toMutableList()
+        val existing = nodes.indexOfFirst { it.id == nodeId }
+        if (existing >= 0) {
+            val node = nodes[existing]
+            nodes[existing] = node.copy(messages = node.messages + provisional)
+        } else {
+            nodes += MessageNode(id = nodeId, messages = listOf(provisional), selectIndex = 0)
+        }
+        return conv.copy(
+            messageNodes = ConversationMergeEngine.sortedNodes(nodes),
+            updateAt = java.time.Instant.now(),
+        )
+    }
+
+    private fun parseRemoteCreatedAt(value: String?): kotlinx.datetime.LocalDateTime {
+        if (!value.isNullOrBlank()) {
+            runCatching { kotlinx.datetime.LocalDateTime.parse(value) }.getOrNull()?.let { return it }
+        }
+        return kotlinx.datetime.Instant.fromEpochMilliseconds(System.currentTimeMillis())
+            .toLocalDateTime(kotlinx.datetime.TimeZone.currentSystemDefault())
+    }
+
+    /**
+     * 对端用户问题：按 A 端 sendQueuedMessage 的正常路径落成一个 USER MessageNode，
+     * 而不是往助手消息上硬贴文本。这样 B 端看起来和自己在聊天页发消息一样。
+     */
+    suspend fun applyRemoteUserMessage(
+        conversationId: Uuid,
+        messageId: Uuid,
+        nodeId: Uuid?,
+        createdAt: String,
+        text: String,
+        assistantId: Uuid? = null,
+    ): Boolean = runCatching {
+        if (text.isEmpty()) return@runCatching true
+        // 解析 A 端带来的图片：还原成原生 Image part（data URI）。显示与发模型都走原生链路，
+        // B 端接着追问时模型也能看到这张图，等价于用户在 B 自己拍的图。
+        val wire = decodeUserWire(text)
+        val parts = buildList {
+            if (wire.text.isNotBlank()) add(UIMessagePart.Text(wire.text))
+            wire.imageDataUris.forEach { add(UIMessagePart.Image(it)) }
+        }
+        if (parts.isEmpty()) return@runCatching true
+        mutateRemoteConversation(conversationId, assistantId) { conv ->
+            upsertRemoteUserMessage(conv, messageId, nodeId, createdAt, parts)
+        }
+    }.onFailure { Log.w(TAG, "applyRemoteUserMessage failed", it) }.getOrDefault(false)
+
+    /** 对端标题控制事件：按 (ts,deviceId) LWW 收敛，避免两端同时生成标题互相覆盖。 */
+    suspend fun applyRemoteTitle(
+        conversationId: Uuid,
+        title: String,
+        remoteDevice: String = "",
+    ): Boolean = runCatching {
+        val stamped = SyncPayloadCodec.decodeStampText(title)
+        val incomingTitle = stamped?.text ?: title
+        val incomingAt = stamped?.ts ?: 0L
+        val incomingDevice = stamped?.device?.ifBlank { remoteDevice }.orEmpty()
+        if (incomingTitle.isEmpty()) return@runCatching true
+        mutateRemoteConversation(conversationId, null) { conv ->
+            val newer = incomingAt > conv.titleAt ||
+                (incomingAt == conv.titleAt && conv.titleAt == 0L) ||
+                (incomingAt == conv.titleAt && incomingDevice < conv.titleDevice.ifBlank { localDeviceName() })
+            if (!newer && conv.title == incomingTitle) null
+            else if (!newer) null
+            else conv.copy(title = incomingTitle, titleAt = incomingAt, titleDevice = incomingDevice)
+        }
+    }.onFailure { Log.w(TAG, "applyRemoteTitle failed", it) }.getOrDefault(false)
+
+    /** 对端分支选择控制事件：新分支/手动切换都按 (ts,deviceId) LWW 收敛。 */
+    suspend fun applyRemoteBranch(
+        conversationId: Uuid,
+        nodeId: Uuid,
+        selectIndex: Int,
+        ts: Long,
+        device: String,
+    ): Boolean = runCatching {
+        mutateRemoteConversation(conversationId, null) { conv ->
+            val node = conv.messageNodes.firstOrNull { it.id == nodeId } ?: return@mutateRemoteConversation null
+            if (selectIndex !in node.messages.indices) return@mutateRemoteConversation null
+            val newer = ts > node.selectAt ||
+                (ts == node.selectAt && device < node.selectDevice.ifBlank { localDeviceName() })
+            if (!newer) return@mutateRemoteConversation null
+            conv.copy(
+                messageNodes = conv.messageNodes.map { n ->
+                    if (n.id == nodeId) n.copy(selectIndex = selectIndex, selectAt = ts, selectDevice = device) else n
+                }
+            )
+        }
+    }.onFailure { Log.w(TAG, "applyRemoteBranch failed", it) }.getOrDefault(false)
+
+    /**
+     * 对端 token/chunk 增量：thinking / answer 分开追加到对应 part。
+     * seq 只做幂等，streamId 变化（网络重试）时清掉旧流内容，避免重试前缀残留。
+     */
+    suspend fun applyRemoteTokenDelta(
+        conversationId: Uuid,
+        messageId: Uuid,
+        nodeId: Uuid?,
+        createdAt: String,
+        streamId: String,
+        seq: Long,
+        eventType: String,
+        text: String,
+        assistantId: Uuid? = null,
+    ): Boolean = runCatching {
+        val isThinking = eventType == SyncPayloadCodec.EVENT_THINKING
+        if (!isThinking && eventType != SyncPayloadCodec.EVENT_ANSWER) return@runCatching false
+        if (text.isEmpty()) return@runCatching true
+
+        val key = RemoteStreamKey(messageId, eventType)
+        val last = remoteStreamLastSeq[key] ?: 0L
+        if (seq <= last) return@runCatching true
+        remoteStreamLastSeq[key] = seq
+
+        val active = remoteStreamActive[key]
+        val resetStream = active != streamId
+        if (resetStream) remoteStreamActive[key] = streamId
+        trimRemoteStreamState()
+
+        mutateRemoteConversation(conversationId, assistantId) { conv ->
+            upsertRemoteStreamDelta(
+                conv = conv,
+                messageId = messageId,
+                nodeId = nodeId,
+                createdAt = createdAt,
+                text = text,
+                isThinking = isThinking,
+                resetStream = resetStream,
+            )
+        }
+    }.onFailure { Log.w(TAG, "applyRemoteTokenDelta failed", it) }.getOrDefault(false)
+
+    private suspend fun mutateRemoteConversation(
+        conversationId: Uuid,
+        assistantId: Uuid?,
+        transform: (Conversation) -> Conversation?,
+    ): Boolean {
+        val session = sessionManager.get(conversationId)
+        if (session != null && session.isInitialized) {
+            val changed = session.tryUpdate(transform)
+            if (changed != null) session.flush()
+            return true
+        }
+        val conv = conversationRepo.getConversationById(conversationId)
+            ?: ensureRemoteConversation(conversationId, assistantId)
+        val updated = transform(conv) ?: return true
+        conversationRepo.updateConversation(updated)
+        return true
+    }
+
+    private suspend fun ensureRemoteConversation(conversationId: Uuid, assistantId: Uuid?): Conversation {
+        val existing = conversationRepo.getConversationById(conversationId)
+        if (existing != null) return existing
+        val settings = settingsStore.awaitLoaded()
+        val targetAssistant = assistantId
+            ?.takeIf { id -> settings.assistants.any { it.id == id } }
+            ?: settings.getCurrentAssistant().id
+        val created = Conversation.ofId(conversationId, assistantId = targetAssistant)
+        conversationRepo.insertConversation(created)
+        return created
+    }
+
+    private fun upsertRemoteUserMessage(
+        conv: Conversation,
+        messageId: Uuid,
+        nodeId: Uuid?,
+        createdAt: String,
+        parts: List<UIMessagePart>,
+    ): Conversation? {
+        val existingNodeIndex = conv.messageNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
+        if (existingNodeIndex >= 0) {
+            // 已存在：正文事件与图片事件分两次到达，或是对账先落地了 content:// 版本。
+            // 用 mergeUserMessageParts 取正文更完整者、图片取并集择优：
+            // 正文先到图片后到能补图，图片先到正文后到也不丢图。
+            val node = conv.messageNodes[existingNodeIndex]
+            val mi = node.messages.indexOfFirst { it.id == messageId }
+            val old = node.messages[mi]
+            val incoming = UIMessage(
+                id = messageId,
+                role = MessageRole.USER,
+                parts = parts,
+                createdAt = parseRemoteCreatedAt(createdAt),
+            )
+            val upgraded = ConversationMergeEngine.mergeUserMessageParts(old, incoming)
+            if (upgraded.parts == old.parts) return null
+            val nodes = conv.messageNodes.toMutableList()
+            nodes[existingNodeIndex] = node.copy(messages = node.messages.toMutableList().also { it[mi] = upgraded })
+            return conv.copy(
+                messageNodes = ConversationMergeEngine.sortedNodes(nodes),
+                updateAt = java.time.Instant.now(),
+            )
+        }
+        val message = UIMessage(
+            id = messageId,
+            role = MessageRole.USER,
+            parts = parts,
+            createdAt = parseRemoteCreatedAt(createdAt),
+        )
+        val node = MessageNode(id = nodeId ?: Uuid.random(), messages = listOf(message), selectIndex = 0)
+        return conv.copy(
+            messageNodes = ConversationMergeEngine.sortedNodes(conv.messageNodes + node),
+            updateAt = java.time.Instant.now(),
+        )
+    }
+
+    private fun upsertRemoteStreamDelta(
+        conv: Conversation,
+        messageId: Uuid,
+        nodeId: Uuid?,
+        createdAt: String,
+        text: String,
+        isThinking: Boolean,
+        resetStream: Boolean,
+    ): Conversation? {
+        val nodeIndex = conv.messageNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
+        if (nodeIndex >= 0) {
+            val node = conv.messageNodes[nodeIndex]
+            val mi = node.messages.indexOfFirst { it.id == messageId }
+            val old = node.messages[mi]
+            // 最终原文已经落库后，迟到的流式块不能再回退它
+            if (old.role != MessageRole.ASSISTANT || old.finishedAt != null) return null
+            val parts = old.parts.toMutableList()
+            if (resetStream) {
+                parts.removeAll { part ->
+                    if (isThinking) part is UIMessagePart.Reasoning else part is UIMessagePart.Text
+                }
+            }
+            val partIndex = parts.indexOfFirst { part ->
+                if (isThinking) part is UIMessagePart.Reasoning else part is UIMessagePart.Text
+            }
+            if (partIndex >= 0) {
+                parts[partIndex] = if (isThinking) {
+                    val reasoning = parts[partIndex] as UIMessagePart.Reasoning
+                    reasoning.copy(reasoning = reasoning.reasoning + text, finishedAt = null)
+                } else {
+                    val part = parts[partIndex] as UIMessagePart.Text
+                    part.copy(text = part.text + text)
+                }
+            } else {
+                parts += if (isThinking) {
+                    UIMessagePart.Reasoning(reasoning = text, finishedAt = null)
+                } else {
+                    UIMessagePart.Text(text)
+                }
+            }
+            val updated = old.copy(parts = parts, finishedAt = null)
+            val nodes = conv.messageNodes.toMutableList().also { nodes ->
+                nodes[nodeIndex] = node.copy(messages = node.messages.toMutableList().also { msgs ->
+                    msgs[mi] = updated
+                })
+            }
+            return conv.copy(
+                messageNodes = ConversationMergeEngine.sortedNodes(nodes),
+                updateAt = java.time.Instant.now(),
+            )
+        }
+
+        val targetNodeId = nodeId ?: return null
+        val part = if (isThinking) {
+            UIMessagePart.Reasoning(reasoning = text, finishedAt = null)
+        } else {
+            UIMessagePart.Text(text)
+        }
+        val provisional = UIMessage(
+            id = messageId,
+            role = MessageRole.ASSISTANT,
+            parts = listOf(part),
+            createdAt = parseRemoteCreatedAt(createdAt),
+            finishedAt = null,
+        )
+        val nodes = conv.messageNodes.toMutableList()
+        val existing = nodes.indexOfFirst { it.id == targetNodeId }
+        if (existing >= 0) {
+            val node = nodes[existing]
+            nodes[existing] = node.copy(messages = node.messages + provisional)
+        } else {
+            nodes += MessageNode(id = targetNodeId, messages = listOf(provisional), selectIndex = 0)
+        }
+        return conv.copy(
+            messageNodes = ConversationMergeEngine.sortedNodes(nodes),
+            updateAt = java.time.Instant.now(),
+        )
+    }
+
+    /**
+     * 对端原始 StreamChunk 增量：复用 A 端同一个 StreamChunkHandler 按序喂入，得到与 A 端
+     * 逐字节一致的消息结构——文本、思考、工具调用、服务端工具全是原生 part，顺序天然是
+     * 「消息→工具调用→消息」，无需任何伪文本重建，全程无感。
+     *
+     * seq 只做幂等；换 streamId（A 端网络重试）时丢弃旧状态机重建，避免重试前缀残留。
+     * 每条流两台状态机（handler + base 消息）必须配对缓存——handler 内部记录 part 下标，
+     * 与 base.parts 一一对应，分开缓存会导致下标错位。
+     */
+    suspend fun applyRemoteChunk(
+        conversationId: Uuid,
+        messageId: Uuid,
+        nodeId: Uuid?,
+        createdAt: String,
+        streamId: String,
+        seq: Long,
+        text: String,
+        assistantId: Uuid? = null,
+        remoteDevice: String = "",
+    ): Boolean = runCatching {
+        val decoded = decodeSyncChunk(text) ?: return@runCatching true
+        val chunk = decoded.chunk
+        // A 端随 chunk 带来的真实模型 id：拿不到就退回 assistantId（至少不是空），
+        // 让 B 端能显示正确的模型名与头像，而不是缺「deepseek-flash」标签。
+        val remoteModelId = decoded.modelId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+            ?: assistantId
+
+        // seq 幂等：同一 messageId 的所有 chunk 共用一个游标（不按事件类型拆分），
+        // 保证严格有序、不重复应用。
+        val seqKey = RemoteStreamKey(messageId, SyncPayloadCodec.EVENT_CHUNK)
+        val last = remoteStreamLastSeq[seqKey] ?: 0L
+        if (seq <= last) return@runCatching true
+        remoteStreamLastSeq[seqKey] = seq
+
+        val streamKey = RemoteChunkKey(messageId, streamId)
+        var state = remoteChunkStates[streamKey]
+        if (state == null) {
+            trimRemoteStreamState() // 先清理，避免误删刚创建的 state
+            // 新流（或重试换流）：从一条空的助手消息开始，与 A 端 stepStart 对齐。
+            val base = UIMessage(
+                id = messageId,
+                role = MessageRole.ASSISTANT,
+                parts = emptyList(),
+                createdAt = parseRemoteCreatedAt(createdAt),
+                finishedAt = null,
+                modelId = remoteModelId, // A 端带来的真实模型 id，B 端据此显示模型名/头像
+            )
+            state = RemoteChunkState(StreamChunkHandler(null), base)
+            remoteChunkStates[streamKey] = state
+        }
+
+        // 关键：handler.handle 只在末尾不是 ASSISTANT 时新建消息；base 本身就是 ASSISTANT，
+        // 所以这里返回的 single() 就是更新后的同一条消息（id 保持 messageId）。
+        state.base = state.handler.handle(listOf(state.base), chunk).single()
+        val updated = state.base
+
+        mutateRemoteConversation(conversationId, assistantId) { conv ->
+            upsertRemoteChunkMessage(conv, updated, nodeId, remoteDevice)
+        }
+    }.onFailure { Log.w(TAG, "applyRemoteChunk failed", it) }.getOrDefault(false)
+
+    /** 把 handler 还原出的整条助手消息替换进会话（按 messageId 定位），无则新建 node。 */
+    private fun upsertRemoteChunkMessage(
+        conv: Conversation,
+        message: UIMessage,
+        nodeId: Uuid?,
+        remoteDevice: String = "",
+    ): Conversation? {
+        val nodeIndex = conv.messageNodes.indexOfFirst { node -> node.messages.any { it.id == message.id } }
+        if (nodeIndex >= 0) {
+            val node = conv.messageNodes[nodeIndex]
+            val mi = node.messages.indexOfFirst { it.id == message.id }
+            val nodes = conv.messageNodes.toMutableList().also { ns ->
+                ns[nodeIndex] = node.copy(messages = node.messages.toMutableList().also { msgs -> msgs[mi] = message })
+            }
+            return conv.copy(messageNodes = ConversationMergeEngine.sortedNodes(nodes), updateAt = java.time.Instant.now())
+        }
+        val targetNodeId = nodeId ?: return null
+        val nodes = conv.messageNodes.toMutableList()
+        val existing = nodes.indexOfFirst { it.id == targetNodeId }
+        val selectAt = message.createdAt.toInstant(TimeZone.UTC).toEpochMilliseconds()
+        if (existing >= 0) {
+            val node = nodes[existing]
+            // 新分支到达对端：保留旧分支，并自动切到刚生成的新分支
+            nodes[existing] = node.copy(
+                messages = node.messages + message,
+                selectIndex = node.messages.size,
+                selectAt = selectAt,
+                selectDevice = remoteDevice,
+            )
+        } else {
+            nodes += MessageNode(
+                id = targetNodeId,
+                messages = listOf(message),
+                selectIndex = 0,
+                selectAt = selectAt,
+                selectDevice = remoteDevice,
+            )
+        }
+        return conv.copy(messageNodes = ConversationMergeEngine.sortedNodes(nodes), updateAt = java.time.Instant.now())
+    }
+
+    /**
+     * 一轮生成结束时清掉该会话的流式状态机，避免长期累积；最终原文由对账按 messageId 覆盖。
+     * messageId 为空时按会话粒度兜底清理。
+     */
+    fun clearRemoteChunkState(messageId: Uuid?) {
+        if (messageId == null) {
+            remoteChunkStates.clear()
+            return
+        }
+        remoteChunkStates.entries.removeIf { it.key.messageId == messageId }
+    }
+
+    private fun trimRemoteStreamState() {
+        if (remoteStreamLastSeq.size <= 512 && remoteStreamActive.size <= 512 &&
+            remoteChunkStates.size <= 128
+        ) return
+        remoteStreamLastSeq.clear()
+        remoteStreamActive.clear()
+        // 异常中断（没收到 done）的流状态机可能残留；超阈值整体清理，
+        // 下一块 chunk 会用 (messageId, streamId) 重建，不会丢内容。
+        remoteChunkStates.clear()
+    }
 
     fun getGenerationJobStateFlow(conversationId: Uuid): Flow<Job?> =
         sessionManager.getGenerationJobStateFlow(conversationId)
@@ -352,7 +977,11 @@ class ChatService(
         // settingsFlow 在启动初期还是占位值，固定配置必须基于真实设置
         val bound = conversation.bindConfig(settingsStore.awaitLoaded())
         if (bound !== conversation) conversationRepo.updateConversationConfig(bound)
-        return bound
+        // 修复历史遗留的同步顺序错误：UI 按列表顺序展示，指纹却按 node id 规范化，
+        // 所以「用户问题晚于助手回答落库」不会被差异对账发现。加载时顺手纠正。
+        val normalized = ConversationMergeEngine.normalize(bound) ?: return bound
+        conversationRepo.updateConversation(normalized)
+        return normalized
     }
 
     /**
@@ -512,21 +1141,65 @@ class ChatService(
                 // 等待中的通知存成用户消息之前的节点：写进回复的话，重新生成时就丢了。
                 // 不回复时留在收件箱，这一轮结束后单独开一轮
                 val notices = if (queued.answer) session.inbox.takeNotices() else emptyList()
+                // 用户问题必须和 A 端本地显示走同一条路径：构造 USER 消息 -> MessageNode -> session.flush。
+                val userMessage = UIMessage(role = MessageRole.USER, parts = processedContent)
+                val userNode = userMessage.toMessageNode()
                 session.update {
                     it.copy(
                         messageNodes = it.messageNodes +
                             listOfNotNull(notices.takeIf { n -> n.isNotEmpty() }?.toNoticeNode()) +
-                            UIMessage(
-                                role = MessageRole.USER,
-                                parts = processedContent,
-                            ).toMessageNode(),
+                            userNode,
                     )
                 }
                 session.flush()
+
+                // 先同步用户问题，再进入模型生成；有序镜像队列保证 token 不会排到它前面。
+                val syncSessionId = Uuid.random()
+                val userText = userMessage.toText()
+                // 关键：正文与图片彻底分离。EVENT_USER 只带纯文字，体积恒定、必达；
+                // 图片走独立的 EVENT_USER_IMAGE，任何一步失败都只丢图片，绝不拖累正文上屏。
+                // 旧实现把几百 KB 的 base64 塞进 EVENT_USER.text，一处失败整条消息（含文字）全丢。
+                runCatching {
+                    syncMirror.onRealtimeEvent(
+                        conversationId = conversationId.toString(),
+                        sessionId = syncSessionId.toString(),
+                        assistantId = assistant.id.toString(),
+                        messageId = userMessage.id.toString(),
+                        nodeId = userNode.id.toString(),
+                        createdAt = userMessage.createdAt.toString(),
+                        streamId = "",
+                        seq = 1L,
+                        eventType = SyncPayloadCodec.EVENT_USER,
+                        text = userText,
+                    )
+                }.onFailure { Log.w(TAG, "sync user text failed", it) }
+
+                // 图片单独一条：本地 content/file uri 在 B 端无效，读成压缩 data URI。
+                // 每张图单独兜底；压缩/编码失败只影响图片，正文已经独立发出。
+                val imageUris = runCatching {
+                    processedContent.filterIsInstance<UIMessagePart.Image>()
+                        .mapNotNull { part -> runCatching { context.localImageToDataUri(part.url) }.getOrNull() }
+                }.getOrDefault(emptyList())
+                if (imageUris.isNotEmpty()) {
+                    runCatching {
+                        syncMirror.onRealtimeEvent(
+                            conversationId = conversationId.toString(),
+                            sessionId = syncSessionId.toString(),
+                            assistantId = assistant.id.toString(),
+                            messageId = userMessage.id.toString(),
+                            nodeId = userNode.id.toString(),
+                            createdAt = userMessage.createdAt.toString(),
+                            streamId = "",
+                            seq = 2L,
+                            eventType = SyncPayloadCodec.EVENT_USER_IMAGE,
+                            text = encodeUserWire(userText, imageUris),
+                        )
+                    }.onFailure { Log.w(TAG, "sync user images failed", it) }
+                }
                 session.submittingMessage = null
 
                 // 开始补全
-                val result = if (queued.answer) runTurn(session) else null
+                val result = if (queued.answer) runTurn(session, syncSessionId = syncSessionId) else null
 
                 queued.reply?.completeWith(runCatching {
                     check(result != TurnResult.Failed) { context.getString(R.string.chat_page_voice_generation_failed) }
@@ -695,8 +1368,66 @@ class ChatService(
      * 开了自动压缩时，工具执行完发现上下文占用达到阈值就在这里压缩，之后的步骤写进检查点后面新的一条回复。
      * 失败时报告错误、暂停消息队列并返回 [TurnResult.Failed]；取消时直接抛出。
      */
-    private suspend fun runTurn(session: ConversationSession, regenerateNodeId: Uuid? = null): TurnResult {
+    private suspend fun runTurn(
+        session: ConversationSession,
+        regenerateNodeId: Uuid? = null,
+        syncSessionId: Uuid? = null,
+    ): TurnResult {
         val conversationId = session.id
+        // 双设备同步：一轮生成对应一个 sessionId；seq 贯穿用户问题之后的全部增量和控制事件。
+        val syncSession = syncSessionId ?: Uuid.random()
+        val syncSeq = AtomicLong(1L)
+        var syncStreamId = Uuid.random().toString()
+        var syncAssistantId: Uuid? = null
+        var syncLastNodeId: Uuid? = null
+        var syncLastMessageId: Uuid? = null
+
+        fun emitSyncControl(eventType: String, text: String) {
+            runCatching {
+                syncMirror.onRealtimeEvent(
+                    conversationId = conversationId.toString(),
+                    sessionId = syncSession.toString(),
+                    assistantId = syncAssistantId?.toString().orEmpty(),
+                    messageId = syncLastMessageId?.toString().orEmpty(),
+                    nodeId = syncLastNodeId?.toString().orEmpty(),
+                    createdAt = "",
+                    streamId = syncStreamId,
+                    seq = syncSeq.incrementAndGet(),
+                    eventType = eventType,
+                    text = text,
+                )
+            }
+        }
+
+        fun mirrorProviderChunk(message: UIMessage, chunk: StreamChunk, replyNodeId: Uuid) {
+            // 原始 chunk 原样序列化推送：文本/思考/工具/服务端工具/Start/End/Finish 全部按顺序
+            // 发给 B，B 端用同一个 StreamChunkHandler 复现，得到与 A 端一致的消息结构和顺序。
+            // 空增量（TextDelta/ReasoningDelta 的 text 为空）跳过，减少无意义传输，但 Start/End
+            // 等结构事件必须保留——它们决定 part 的边界和顺序。
+            when (chunk) {
+                is StreamChunk.TextDelta -> if (chunk.text.isEmpty()) return
+                is StreamChunk.ReasoningDelta -> if (chunk.text.isEmpty()) return
+                is StreamChunk.ImageDelta -> if (chunk.data.isEmpty()) return
+                else -> Unit
+            }
+            runCatching {
+                syncMirror.onRealtimeEvent(
+                    conversationId = conversationId.toString(),
+                    sessionId = syncSession.toString(),
+                    assistantId = syncAssistantId?.toString().orEmpty(),
+                    messageId = message.id.toString(),
+                    nodeId = replyNodeId.toString(),
+                    createdAt = message.createdAt.toString(),
+                    streamId = syncStreamId,
+                    seq = syncSeq.incrementAndGet(),
+                    eventType = SyncPayloadCodec.EVENT_CHUNK,
+                    text = chunk.encodeForSync(message.modelId?.toString().orEmpty()),
+                )
+            }
+        }
+
+        // 双设备同步：生成开始主动通知对端（旁路镜像，异常不影响主流程）
+        runCatching { syncMirror.onStatus(conversationId.toString(), "started") }
         // 先清理上一轮状态；确定历史后，仅为真正的续写恢复消息 ID。
         session.replyMessageId.value = null
         // 生成开始前失败时通知只用来取消 Live Update，用不到发送者名称
@@ -721,6 +1452,7 @@ class ChatService(
             val canCompress = regenerateNodeId == null || conversation.messageNodes.lastOrNull()?.id == regenerateNodeId
 
             val turn = requestFactory.createContext(settings, conversation)
+            syncAssistantId = turn.assistant.id
             senderName = if (turn.assistant.useAssistantAvatar) {
                 turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
             } else {
@@ -753,6 +1485,9 @@ class ChatService(
                             }
                             true
                         },
+                        streamChunkObserver = { message, chunk ->
+                            mirrorProviderChunk(message, chunk, replyNodeId)
+                        },
                     )
                     finishReason = null
                     runAgent(request, hooks).flowOn(Dispatchers.IO).collect { event ->
@@ -760,8 +1495,19 @@ class ChatService(
                             is AgentEvent.MessageUpdated -> {
                                 // 生成过程中只有网络重试的提示会留着，收到新内容说明重试已经成功
                                 session.processingStatus.value = null
-                                session.update { it.upsertMessage(replyNodeId, event.message) }
+                                session.update {
+                                    it.upsertMessage(
+                                        nodeId = replyNodeId,
+                                        message = event.message,
+                                        selectAt = System.currentTimeMillis(),
+                                        selectDevice = localDeviceName(),
+                                    )
+                                }
                                 session.replyMessageId.value = event.message.id
+                                // 流式正文已经由 provider chunk 钩子按 token 增量同步，
+                                // 这里只记住最后一次消息身份，供 done/error 控制事件携带。
+                                syncLastNodeId = replyNodeId
+                                syncLastMessageId = event.message.id
                                 // 通知等边缘副作用由 ChatNotificationManager 消费；
                                 // tryEmit 不挂起，事件丢失只影响单次通知更新，不能反压生成链
                                 appEventBus.tryEmit(
@@ -780,11 +1526,19 @@ class ChatService(
                             is AgentEvent.Retrying -> {
                                 logRetry(event.attempt)
                                 session.processingStatus.value = retryStatus(event.attempt)
+                                // 重试会从本步开头重新吐 token：换一个 streamId，让 B 端清掉旧流再追加。
+                                syncStreamId = Uuid.random().toString()
+                                emitSyncControl(
+                                    SyncPayloadCodec.EVENT_STATUS,
+                                    "retry:${event.attempt.retry}",
+                                )
                             }
 
                             is AgentEvent.Finished -> {
                                 Log.i(TAG, "runTurn: finished (${event.reason})")
                                 finishReason = event.reason
+                                // 不在这里发 finished：此刻会话内存还没 flush，
+                                // 对端如果马上来拉摘要会拿到旧内容。改到 finally 落库后发。
                             }
                         }
                     }
@@ -800,6 +1554,30 @@ class ChatService(
                     session.processingStatus.value = null
                     // 可能被取消了，或者意外结束，兜底保存
                     val finished = session.finishGeneration()
+                    // finished 必须晚于 flush：对端收到后立刻对账，必须能拿到完整原文。
+                    // 取消/失败时 finishReason 为空，由下面的 catch 发 failed，不在这里误报完成。
+                    if (finishReason != null) {
+                        runCatching {
+                            syncMirror.onStatus(conversationId.toString(), "finished:$finishReason")
+                        }
+                        // 新分支/重生成结束后把当前选中分支推给对端，必须在 done 之前入队。
+                        val branchId = syncLastNodeId
+                        if (branchId != null) {
+                            finished.messageNodes.firstOrNull { it.id == branchId }?.let { node ->
+                                emitSyncControl(
+                                    SyncPayloadCodec.EVENT_BRANCH,
+                                    SyncPayloadCodec.encodeBranchText(
+                                        nodeId = node.id.toString(),
+                                        selectIndex = node.selectIndex,
+                                        ts = node.selectAt,
+                                        device = node.selectDevice.ifBlank { localDeviceName() },
+                                    ),
+                                )
+                            }
+                        }
+                        // done 是控制事件，必须在原文 flush 之后入队；B 端收到后做最终对账验证。
+                        emitSyncControl(SyncPayloadCodec.EVENT_DONE, finishReason.toString())
+                    }
                     // 生成结束：取消 Live Update 通知，后台时发送完成通知
                     appEventBus.emit(
                         AppEvent.ChatGenerationEnded(
@@ -821,6 +1599,8 @@ class ChatService(
             }
             return TurnResult.Finished(reason)
         } catch (e: CancellationException) {
+            runCatching { syncMirror.onStatus(conversationId.toString(), "failed:cancelled") }
+            emitSyncControl(SyncPayloadCodec.EVENT_ERROR, "cancelled")
             appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
             throw e
         } catch (e: InvalidMcpServerNamesException) {
@@ -831,9 +1611,13 @@ class ChatService(
                 ),
                 conversationId = conversationId,
             )
+            runCatching { syncMirror.onStatus(conversationId.toString(), "failed:mcp") }
+            emitSyncControl(SyncPayloadCodec.EVENT_ERROR, "mcp")
             return TurnResult.Failed
         } catch (e: Exception) {
             // 兜底取消 Live Update 通知（生成开始前失败时上面的 finally 不会执行）
+            runCatching { syncMirror.onStatus(conversationId.toString(), "failed:error") }
+            emitSyncControl(SyncPayloadCodec.EVENT_ERROR, "error")
             appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
             session.inbox.pause()
             e.printStackTrace()
@@ -845,6 +1629,8 @@ class ChatService(
             // 组装请求体时一次性分配上百 MB（多张大图的 base64）会 OOM。它不是 Exception，
             // 不接住就只会落到 AppScope 打日志，界面看不到任何错误 (#2365)。
             // 抛出后那块大分配已随栈展开释放，可以继续运行
+            runCatching { syncMirror.onStatus(conversationId.toString(), "failed:oom") }
+            emitSyncControl(SyncPayloadCodec.EVENT_ERROR, "oom")
             appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
             session.inbox.pause()
             Log.e(TAG, "runTurn: out of memory", e)
@@ -932,13 +1718,31 @@ class ChatService(
 
             runCatching {
                 val title = metaGenerator.generateTitle(settings, conversation)
+                val titleAt = System.currentTimeMillis()
+                val titleDevice = localDeviceName()
                 // 只写标题这一列：这时可能已经在生成下一轮，不能把还没生成完的内容一起落库。
                 // 生成期间会话被删除的话不写入
                 session.updateMetadata(
-                    transform = { it.copy(title = title) },
-                    persist = { conversationRepo.updateTitle(conversationId, title) },
+                    transform = { it.copy(title = title, titleAt = titleAt, titleDevice = titleDevice) },
+                    persist = { conversationRepo.updateTitle(conversationId, title, titleAt, titleDevice) },
                     expectedIncarnation = incarnation,
                 )
+                // 双设备同步：标题生成后即时推给对端（首轮对话本地尚无标题，
+                // A 生成完必须对 B 可见，不能等 30s 对账）。异常不影响主流程。
+                runCatching {
+                    syncMirror.onRealtimeEvent(
+                        conversationId = conversationId.toString(),
+                        sessionId = conversationId.toString(),
+                        assistantId = "",
+                        messageId = "",
+                        nodeId = "",
+                        createdAt = "",
+                        streamId = "",
+                        seq = 1L,
+                        eventType = SyncPayloadCodec.EVENT_TITLE,
+                        text = SyncPayloadCodec.encodeStampText(titleAt, titleDevice, title),
+                    )
+                }
             }.onFailure {
                 it.printStackTrace()
                 addError(
@@ -1284,11 +2088,27 @@ class ChatService(
     }
 
     suspend fun updateTitle(conversationId: Uuid, title: String) {
+        val titleAt = System.currentTimeMillis()
+        val titleDevice = localDeviceName()
         updateColumn(
             conversationId = conversationId,
-            transform = { it.copy(title = title) },
-            persist = { conversationRepo.updateTitle(conversationId, title) },
+            transform = { it.copy(title = title, titleAt = titleAt, titleDevice = titleDevice) },
+            persist = { conversationRepo.updateTitle(conversationId, title, titleAt, titleDevice) },
         )
+        runCatching {
+            syncMirror.onRealtimeEvent(
+                conversationId = conversationId.toString(),
+                sessionId = conversationId.toString(),
+                assistantId = "",
+                messageId = "",
+                nodeId = "",
+                createdAt = "",
+                streamId = "",
+                seq = 1L,
+                eventType = SyncPayloadCodec.EVENT_TITLE,
+                text = SyncPayloadCodec.encodeStampText(titleAt, titleDevice, title),
+            )
+        }
     }
 
     /**
@@ -1511,6 +2331,8 @@ class ChatService(
         nodeId: Uuid,
         selectIndex: Int
     ) {
+        val selectAt = System.currentTimeMillis()
+        val selectDevice = localDeviceName()
         mutate(conversationId) { conversation ->
             val targetNode = conversation.messageNodes.firstOrNull { it.id == nodeId }
                 ?: throw NotFoundException("Message node not found")
@@ -1518,7 +2340,21 @@ class ChatService(
                 throw BadRequestException("Invalid selectIndex")
             }
             if (targetNode.selectIndex == selectIndex) return@mutate conversation
-            conversation.selectBranch(nodeId, selectIndex)
+            conversation.selectBranch(nodeId, selectIndex, selectAt, selectDevice)
+        }
+        runCatching {
+            syncMirror.onRealtimeEvent(
+                conversationId = conversationId.toString(),
+                sessionId = conversationId.toString(),
+                assistantId = "",
+                messageId = "",
+                nodeId = nodeId.toString(),
+                createdAt = "",
+                streamId = "",
+                seq = 1L,
+                eventType = SyncPayloadCodec.EVENT_BRANCH,
+                text = SyncPayloadCodec.encodeBranchText(nodeId.toString(), selectIndex, selectAt, selectDevice),
+            )
         }
     }
 

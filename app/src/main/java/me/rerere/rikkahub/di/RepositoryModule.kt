@@ -25,7 +25,7 @@ import java.io.File
 
 val repositoryModule = module {
     single {
-        ConversationRepository(get(), get(), get(), get(), get(), get())
+        ConversationRepository(get(), get(), get(), get(), get(), get(), get())
     }
 
     single {
@@ -58,8 +58,16 @@ val repositoryModule = module {
 
     single {
         val context: Context = get()
+        val settingsStore = get<me.rerere.rikkahub.data.datastore.SettingsStore>()
+        val syncCfg = settingsStore.settingsFlow.value.syncConfig
+        // 沙箱优先安装到外部目录：配置开启且路径合法时使用外部目录，否则回退内部 filesDir
+        val workspaceBase = me.rerere.rikkahub.data.sync.p2p.ExternalWorkspaceRoot.resolve(
+            context = context,
+            preferExternal = syncCfg.preferExternalWorkspace,
+            externalPath = syncCfg.externalWorkspacePath,
+        )
         WorkspaceManager(
-            baseDir = File(context.filesDir, "workspaces"),
+            baseDir = workspaceBase,
             shellRunner = ProotShellRunner(
                 nativeLibraryDir = File(context.applicationInfo.nativeLibraryDir),
             ),

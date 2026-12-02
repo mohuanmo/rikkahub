@@ -168,6 +168,15 @@ private val SAMPLE = Settings(
     webServerLocalhostOnly = true,
     backupReminderConfig = BackupReminderConfig(enabled = true),
     sponsorAlertDismissedAt = 7,
+    syncEnabled = true,
+    syncConfig = SyncConfig(
+        role = SyncRole.SECONDARY,
+        deviceName = "device-a",
+        peerName = "device-b",
+        port = 8091,
+        sandboxConfirmed = true,
+        preferExternalWorkspace = true,
+    ),
 )
 
 private val STORED_KEYS = setOf(
@@ -223,4 +232,6 @@ private val STORED_KEYS = setOf(
     "quick_messages",
     "backup_reminder_config",
     "sponsor_alert_dismissed_at",
+    "sync_enabled",
+    "sync_config",
 )

@@ -118,6 +118,12 @@ class MemoryConsolidationScheduler(
     private val isAppVisible: () -> Boolean = { true },
     private val idleDelay: Duration = 2.minutes,
     private val maxPendingTurns: Int = 6,
+    /**
+     * 双设备同步时是否应把做梦让给对端：对端在线且当前正在同步（说明对端刚产生新对话、
+     * 是"最后使用的设备"）时返回 true，本机只走倒计时等待对端做完并同步进度，不重复做梦。
+     * 只作用于兜底扫描入口；本地真实对话结束（onTurnFinished）永远不受此限制。
+     */
+    private val shouldYieldToPeer: () -> Boolean = { false },
 ) {
     private val lock = Any()
 
@@ -162,9 +168,22 @@ class MemoryConsolidationScheduler(
         worker.markConsolidated(fork)
     }
 
+    /**
+     * 兜底扫描是否应让给对端。对端在线且正在同步，说明对端刚产生新对话、是"最后使用的设备"，
+     * 它会走 onTurnFinished 正常做梦并把进度同步回来；本机此时若也做，只会重复调用模型。
+     * 让行时仅延后定时器（不取消），对端没做的话计时到了仍会由本机补做，不会丢整理。
+     */
+    private fun yieldToPeer(memoryId: String): Boolean {
+        if (!shouldYieldToPeer()) return false
+        restartTimer(memoryId)
+        return true
+    }
+
     /** 应用被切到后台：之后空闲计时不一定还能走完，有待整理的就现在开始 */
     fun onAppHidden() {
-        synchronized(lock) { pending.filterValues { it.hasAutomatic() }.keys.toList() }.forEach(::launchRun)
+        synchronized(lock) { pending.filterValues { it.hasAutomatic() }.keys.toList() }.forEach { memoryId ->
+            if (!yieldToPeer(memoryId)) launchRun(memoryId)
+        }
     }
 
     /** 用户离开了对话，不会马上再有新消息，不用等到空闲 */
@@ -172,7 +191,7 @@ class MemoryConsolidationScheduler(
         val memoryId = synchronized(lock) {
             pending.entries.firstOrNull { it.value[conversationId]?.automatic == true }?.key
         } ?: return
-        launchRun(memoryId)
+        if (!yieldToPeer(memoryId)) launchRun(memoryId)
     }
 
     /** 应用启动时补上进程被杀前没来得及整理的对话 */

@@ -1,0 +1,109 @@
+package me.rerere.rikkahub.data.sync.p2p
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * 双设备同步的可观测状态。设置页连接状态卡片读取这里。
+ *
+ * 数据来源：SyncDiscovery.peers（mDNS 发现）、FailoverController.state（心跳/epoch）、
+ * SyncClient 的摘要对账与合并统计、SyncPairingStore（配对状态）。
+ */
+class SyncStatus {
+    data class Peer(
+        val name: String,
+        val deviceId: String,
+        val address: String,
+        val port: Int,
+        val lastSeen: Long = System.currentTimeMillis(),
+    )
+
+    /** 单条对话的差异分类（§5.2 阶段二） */
+    enum class DiffKind {
+        MISSING_ON_PEER,
+        MISSING_ON_SELF,
+        CONTENT_DIFF,
+        META_DIFF,
+        SELECTION_DIFF,
+        IN_SYNC,
+    }
+
+    /** 一次对账的阶段；设置页据此显示真实进度，而不是只显示一个布尔值 */
+    enum class SyncPhase { IDLE, SUMMARY, DIFF, PULL, PUSH, VERIFY, DONE, ERROR }
+
+    data class SyncProgress(
+        val phase: SyncPhase = SyncPhase.IDLE,
+        val completed: Int = 0,
+        val total: Int = 0,
+        val detail: String = "",
+    )
+
+    data class ConversationDiff(
+        val conversationId: String,
+        val title: String,
+        val kind: DiffKind,
+        val updateAt: Long,
+        val nodeCount: Int,
+        val totalBytes: Long,
+    )
+
+    /** 对端删除标记：只提示，由用户决定是否同步删除 */
+    data class DeletedNotice(
+        val conversationId: String,
+        val title: String,
+        val deletedAt: Long,
+        val fromDevice: String,
+    )
+
+    data class Stats(
+        val conversationsMerged: Long = 0,
+        val chunksTransferred: Long = 0,
+        val streamEventsPushed: Long = 0,
+        val streamEventsApplied: Long = 0,
+        val auxItemsApplied: Long = 0,
+        val lastSyncAt: Long = 0L,
+        val lastError: String = "",
+    )
+
+    data class State(
+        val enabled: Boolean = false,
+        val discoveryStarted: Boolean = false,
+        val selfName: String = "",
+        val selfId: String = "",
+        val selfPort: Int = 0,
+        val peers: List<Peer> = emptyList(),
+        val peerAlive: Boolean = false,
+        val epoch: Int = 0,
+        val isActive: Boolean = false,
+        val heartbeatStatus: String = "idle",
+        val syncing: Boolean = false,
+        val progress: SyncProgress = SyncProgress(),
+        val diffs: List<ConversationDiff> = emptyList(),
+        val pendingDeletes: List<DeletedNotice> = emptyList(),
+        val stats: Stats = Stats(),
+        // 配对状态：null=未知，false=未配对，true=已配对
+        val paired: Boolean? = null,
+        val pairedPeerName: String = "",
+        val pairedPeerId: String = "",
+    )
+
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State> = _state.asStateFlow()
+
+    fun update(transform: (State) -> State) {
+        _state.value = transform(_state.value)
+    }
+
+    fun addDeleteNotice(notice: DeletedNotice) {
+        _state.value = _state.value.copy(
+            pendingDeletes = (_state.value.pendingDeletes + notice).distinctBy { it.conversationId }
+        )
+    }
+
+    fun removeDeleteNotice(conversationId: String) {
+        _state.value = _state.value.copy(
+            pendingDeletes = _state.value.pendingDeletes.filterNot { it.conversationId == conversationId }
+        )
+    }
+}

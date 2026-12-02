@@ -24,6 +24,7 @@ import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.data.sync.p2p.SyncDeleteReporter
 import me.rerere.rikkahub.utils.JsonInstant
 import java.time.Instant
 import kotlin.uuid.Uuid
@@ -35,6 +36,7 @@ class ConversationRepository(
     private val database: AppDatabase,
     private val filesManager: FilesManager,
     private val messageFtsManager: MessageFtsManager,
+    private val syncDeleteReporter: SyncDeleteReporter? = null,
 ) {
     companion object {
         private const val PAGE_SIZE = 20
@@ -337,7 +339,7 @@ class ConversationRepository(
         messageFtsManager.indexConversation(conversation)
     }
 
-    suspend fun deleteConversation(conversation: Conversation) {
+    suspend fun deleteConversation(conversation: Conversation, reportDelete: Boolean = true) {
         // 获取完整的 Conversation（包含 messageNodes）以正确清理文件
         val fullConversation = if (conversation.messageNodes.isEmpty()) {
             getConversationById(conversation.id) ?: conversation
@@ -345,6 +347,16 @@ class ConversationRepository(
             conversation
         }
         val conversationId = conversation.id.toString()
+        // 删除不同步：只把“已删除”标记交给同步层，对端需要用户确认才会删
+        if (reportDelete) {
+            runCatching {
+                syncDeleteReporter?.reportLocalDelete(
+                    conversationId = conversationId,
+                    title = fullConversation.title,
+                    deletedAt = System.currentTimeMillis(),
+                )
+            }
+        }
         messageFtsManager.deleteConversation(conversationId)
         database.withTransaction {
             // 收藏表和会话没有外键，要单独删
@@ -405,6 +417,8 @@ class ConversationRepository(
             workspaceCwd = conversation.workspaceCwd ?: "",
             folderId = conversation.folderId?.toString() ?: "",
             config = conversation.config?.let { JsonInstant.encodeToString(it) } ?: "",
+            titleAt = conversation.titleAt,
+            titleDevice = conversation.titleDevice,
         )
     }
 
@@ -427,6 +441,8 @@ class ConversationRepository(
             workspaceCwd = conversationEntity.workspaceCwd.ifEmpty { null },
             folderId = conversationEntity.folderId.ifEmpty { null }?.let { Uuid.parse(it) },
             config = conversationEntity.config.ifEmpty { null }?.let { JsonInstant.decodeFromString(it) },
+            titleAt = conversationEntity.titleAt,
+            titleDevice = conversationEntity.titleDevice,
         )
     }
 
@@ -464,8 +480,13 @@ class ConversationRepository(
         )
     }
 
-    suspend fun updateTitle(conversationId: Uuid, title: String) {
-        conversationDAO.updateTitle(conversationId.toString(), title)
+    suspend fun updateTitle(
+        conversationId: Uuid,
+        title: String,
+        titleAt: Long = System.currentTimeMillis(),
+        titleDevice: String = "",
+    ) {
+        conversationDAO.updateTitle(conversationId.toString(), title, titleAt, titleDevice)
     }
 
     suspend fun updateCustomSystemPrompt(conversationId: Uuid, customSystemPrompt: String?) {
@@ -536,6 +557,8 @@ class ConversationRepository(
                             id = nodeId,
                             messages = messages,
                             selectIndex = entity.selectIndex,
+                            selectAt = entity.selectAt,
+                            selectDevice = entity.selectDevice,
                             isFavorite = favoriteNodeIds.contains(nodeId)
                         )
                     )
@@ -553,7 +576,9 @@ class ConversationRepository(
                 conversationId = conversationId,
                 nodeIndex = index,
                 messages = JsonInstant.encodeToString(node.messages),
-                selectIndex = node.selectIndex
+                selectIndex = node.selectIndex,
+                selectAt = node.selectAt,
+                selectDevice = node.selectDevice,
             )
         }
         messageNodeDAO.insertAll(entities)

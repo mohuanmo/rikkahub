@@ -173,6 +173,10 @@ class SettingsStore internal constructor(
         val WEB_SERVER_ACCESS_PASSWORD = stringPreferencesKey("web_server_access_password")
         val WEB_SERVER_LOCALHOST_ONLY = booleanPreferencesKey("web_server_localhost_only")
 
+        // 双设备局域网同步
+        val SYNC_ENABLED = booleanPreferencesKey("sync_enabled")
+        val SYNC_CONFIG = stringPreferencesKey("sync_config")
+
         // 提示词注入
         val MODE_INJECTIONS = stringPreferencesKey("mode_injections")
         val LOREBOOKS = stringPreferencesKey("lorebooks")

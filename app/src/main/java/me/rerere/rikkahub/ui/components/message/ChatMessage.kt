@@ -194,6 +194,10 @@ fun ChatMessage(
                 parts = message.parts,
                 annotations = message.annotations,
                 loading = loading,
+                // 流式接收时 finishedAt 会从 null 变为非 null（对账把完整原文覆盖过来）。
+                // 用它做 key 的一部分，完成时强制重建有状态的 Markdown 解析器，避免半成品
+                // 公式（如 $\frac{）的错误 AST 被增量复用，导致公式要重启才显示正确。
+                messageFinished = message.finishedAt != null,
                 model = model,
                 onToolApproval = onToolApproval,
                 onToolAnswer = onToolAnswer,
@@ -305,6 +309,7 @@ private fun MessagePartsBlock(
     parts: List<UIMessagePart>,
     annotations: List<UIMessageAnnotation>,
     loading: Boolean,
+    messageFinished: Boolean = false,
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onUserMessageClick: (() -> Unit)? = null,
@@ -409,7 +414,11 @@ private fun MessagePartsBlock(
                 spec?.let { ChartCard(spec = it) }
             }
 
-            is MessagePartBlock.ContentBlock -> key(block.index) {
+            // key 带上完成状态：流式中的半成品文本与完成后的完整文本用不同的解析器实例。
+            // BetterText 的 Markdown 解析器是有状态且跨 content 增量复用的，同一个实例里
+            // 先喂入 `$\frac{` 再喂入完整公式会残留错误 AST；换 key 强制用完整文本重建即可正确显示，
+            // 效果等同于重启，但不需要用户手动重启应用。
+            is MessagePartBlock.ContentBlock -> key(block.index, messageFinished) {
                 when (val part = block.part) {
                     is UIMessagePart.Text -> {
                         // 只有正在生成的最后一段文字可能停在没写完的语法上

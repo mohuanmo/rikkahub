@@ -36,6 +36,9 @@ data class Conversation(
     val workspaceCwd: String? = null,
     // 所属文件夹（助手内分组），null 表示未归入任何文件夹
     val folderId: Uuid? = null,
+    // 标题版本戳：双端标题用 (titleAt, titleDevice) LWW 收敛，避免括号/重生成标题来回覆盖
+    val titleAt: Long = 0L,
+    val titleDevice: String = "",
     @Transient
     val newConversation: Boolean = false
 ) {
@@ -95,16 +98,33 @@ data class Conversation(
      * 写入一条消息：[nodeId] 节点里已有同 id 的消息就原地替换（不改变选中的分支），否则作为新分支加入并选中；
      * 节点不存在时追加到末尾。按节点 id 而不是下标定位，生成期间别的节点被增删、分支被切换，回复也不会写错位置。
      */
-    fun upsertMessage(nodeId: Uuid, message: UIMessage): Conversation {
+    fun upsertMessage(
+        nodeId: Uuid,
+        message: UIMessage,
+        selectAt: Long = System.currentTimeMillis(),
+        selectDevice: String = "",
+    ): Conversation {
         // 生成中的回复几乎总在最后一个节点
         val index = messageNodes.indexOfLast { it.id == nodeId }
         if (index == -1) {
-            return copy(messageNodes = messageNodes + MessageNode(id = nodeId, messages = listOf(message)))
+            return copy(
+                messageNodes = messageNodes + MessageNode(
+                    id = nodeId,
+                    messages = listOf(message),
+                    selectAt = selectAt,
+                    selectDevice = selectDevice,
+                )
+            )
         }
         val node = messageNodes[index]
         val existing = node.messages.indexOfFirst { it.id == message.id }
         val updated = if (existing == -1) {
-            node.copy(messages = node.messages + message, selectIndex = node.messages.size)
+            node.copy(
+                messages = node.messages + message,
+                selectIndex = node.messages.size,
+                selectAt = selectAt,
+                selectDevice = selectDevice,
+            )
         } else {
             node.copy(messages = node.messages.toMutableList().also { it[existing] = message })
         }
@@ -131,6 +151,9 @@ data class MessageNode(
     val id: Uuid = Uuid.random(),
     val messages: List<UIMessage>,
     val selectIndex: Int = 0,
+    // 分支选择版本戳：谁最后切换/新增分支谁胜出，避免正文相同却反复判为内容差异
+    val selectAt: Long = 0L,
+    val selectDevice: String = "",
     @Transient
     val isFavorite: Boolean = false,
 ) {

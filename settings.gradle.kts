@@ -24,6 +24,8 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        // 国内镜像前置加速；com.github.* 依赖仍走 jitpack
+        maven { url = uri("https://mirrors.tencent.com/nexus/repository/maven-public/") }
         google()
         mavenCentral()
         maven("https://jitpack.io")

@@ -19,6 +19,7 @@ import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.sync.p2p.SyncRepository
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.service.ChatService
@@ -33,6 +34,7 @@ import me.rerere.rikkahub.web.routes.eventsRoutes
 import me.rerere.rikkahub.web.routes.filesRoutes
 import me.rerere.rikkahub.web.routes.folderRoutes
 import me.rerere.rikkahub.web.routes.settingsRoutes
+import me.rerere.rikkahub.web.routes.syncRoutes
 import java.security.MessageDigest
 
 private const val WEB_JWT_ISSUER = "rikkahub-web"
@@ -59,7 +61,8 @@ fun Application.configureWebApi(
     conversationRepo: ConversationRepository,
     folderRepo: FolderRepository,
     settingsStore: SettingsStore,
-    filesManager: FilesManager
+    filesManager: FilesManager,
+    syncRepository: SyncRepository
 ) {
     val jwtEnabled = settingsStore.settingsFlow.value.webServerJwtEnabled
 
@@ -152,6 +155,8 @@ fun Application.configureWebApi(
 
             aiIconRoutes(context)
 
+            // 双设备同步 API：复用 WebServer 携带的 access_token 鉴权。
+            // 放在鉴权块内，与其余 /api 路由保持一致的访问控制。
             if (jwtEnabled) {
                 authenticate(WEB_AUTH_PROVIDER) {
                     conversationRoutes(chatService, conversationRepo, folderRepo, settingsStore)
@@ -160,6 +165,7 @@ fun Application.configureWebApi(
                     settingsRoutes(settingsStore)
                     filesRoutes(filesManager, context)
                     assetsRoutes(context)
+                    syncRoutes(syncRepository)
                 }
             } else {
                 conversationRoutes(chatService, conversationRepo, folderRepo, settingsStore)
@@ -168,6 +174,7 @@ fun Application.configureWebApi(
                 settingsRoutes(settingsStore)
                 filesRoutes(filesManager, context)
                 assetsRoutes(context)
+                syncRoutes(syncRepository)
             }
         }
     }

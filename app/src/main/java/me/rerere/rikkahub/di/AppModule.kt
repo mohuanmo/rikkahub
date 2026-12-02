@@ -154,6 +154,7 @@ val appModule = module {
             filesManager = get(),
             folderRepository = get(),
             backgroundShellManager = get(),
+            syncMirror = get(),
         )
     }
 
@@ -177,7 +178,8 @@ val appModule = module {
             conversationRepo = get(),
             folderRepo = get(),
             settingsStore = get(),
-            filesManager = get()
+            filesManager = get(),
+            syncRepository = get()
         )
     }
 }
