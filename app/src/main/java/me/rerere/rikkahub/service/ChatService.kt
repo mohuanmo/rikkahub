@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
@@ -113,6 +114,9 @@ import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatService"
+
+/** 等待上一轮生成的最长时间：超时后取消前任继续，避免挂起的任务把任务槽永久占死。 */
+private const val PREVIOUS_JOB_WAIT_TIMEOUT_MS = 30_000L
 
 /** B 端去重与追加 token 的键：同一条助手消息的 thinking / answer 各自独立累计。 */
 private data class RemoteStreamKey(val messageId: Uuid, val eventType: String)
@@ -1079,8 +1083,10 @@ class ChatService(
         if (content.isEmptyInputMessage()) return
         val session = sessionManager.getOrCreate(conversationId)
         synchronized(session) {
-            // 没有排队的用户输入时，新消息就是用户要继续的意思；等待中的通知跟着这一轮发出
-            if (session.inbox.state.value.messages.isEmpty()) session.inbox.resume()
+            // 用户主动发消息 = 明确的"继续"信号。上一轮失败会 pause 队列，
+            // 旧逻辑只在队列空时 resume，导致失败后残留消息把队列永久锁死（一直转圈、必须重启）。
+            // 现在无条件恢复；工具审批场景另有 isAwaitingToolApproval 保护，不会被绕过。
+            session.inbox.resume()
             session.inbox.enqueue(content, answer)
             dispatchInbox(conversationId)
         }
@@ -1287,7 +1293,11 @@ class ChatService(
             val previousJob = session.getJob()
             val job = launchGenerationJob(conversationId = conversationId) {
                 try {
-                    previousJob?.join()
+                    // 前任若因后台/断网挂起，无超时的 join 会让"重新生成"永久转圈，必须重启。
+                    // 超时就取消前任继续，保证界面总能恢复。
+                    if (withTimeoutOrNull(PREVIOUS_JOB_WAIT_TIMEOUT_MS) { previousJob?.join() } == null) {
+                        previousJob?.cancel(CancellationException("previous generation timed out"))
+                    }
                     session.replyMessageId.value = null
                     ensureInitialized(session)
                     val node = session.state.value.getMessageNodeByMessageId(messageId)
@@ -1338,7 +1348,7 @@ class ChatService(
                 keepAliveInBackground = !hasOtherPendingTools,
             ) {
                 try {
-                    afterPreviousGeneration(previousJob) {
+                    afterPreviousGeneration(previousJob, PREVIOUS_JOB_WAIT_TIMEOUT_MS) {
                         ensureInitialized(session)
                         val newApprovalState = when {
                             answer != null -> ToolApprovalState.Answered(answer)

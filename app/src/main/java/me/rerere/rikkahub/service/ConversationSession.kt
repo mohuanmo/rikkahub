@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
@@ -348,9 +349,17 @@ enum class SessionActivity {
     Compressing,
 }
 
-internal suspend fun afterPreviousGeneration(previous: Job?, block: suspend () -> Unit) {
+internal suspend fun afterPreviousGeneration(
+    previous: Job?,
+    timeoutMs: Long = Long.MAX_VALUE,
+    block: suspend () -> Unit,
+) {
     try {
-        previous?.join()
+        // 前任若挂起（后台/断网），无超时的 join 会让审批/重新生成永久卡住。
+        // 超时后取消前任继续，保证任务槽一定能释放。
+        if (previous != null && withTimeoutOrNull(timeoutMs) { previous.join() } == null) {
+            previous.cancel(CancellationException("previous generation timed out"))
+        }
         block()
     } catch (e: CancellationException) {
         previous?.cancel()
