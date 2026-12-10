@@ -21,7 +21,10 @@ import me.rerere.rikkahub.BuildConfig
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
-private const val API_URL = "https://updates.rikka-ai.com/"
+// 更新清单托管在本仓库的 p2p-sync 分支，由 auto-release 工作流在每次正式包发布后刷新。
+// 版本号跟随上游，下载链接指向本仓库 Releases，确保双端同步定制版不会误报上游官方更新。
+private const val API_URL =
+    "https://raw.githubusercontent.com/mohuanmo/rikkahub/p2p-sync/update.json"
 
 class UpdateChecker(
     private val client: OkHttpClient,

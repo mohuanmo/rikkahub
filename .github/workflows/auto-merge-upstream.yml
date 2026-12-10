@@ -1,0 +1,239 @@
+name: Auto Merge Upstream & Release
+
+# 上游发生更改时自动合并到 p2p-sync 分支，处理冲突，构建正式包并发布产物。
+# 触发方式：
+#   - 定时：每天 UTC 03:00（北京时间 11:00）检查上游是否有新提交
+#   - 手动：workflow_dispatch
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-merge-upstream
+  cancel-in-progress: false
+
+jobs:
+  merge-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout p2p-sync
+        uses: actions/checkout@v4
+        with:
+          ref: p2p-sync
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/rikkahub/rikkahub.git 2>/dev/null || \
+            git remote set-url upstream https://github.com/rikkahub/rikkahub.git
+          git fetch upstream master --no-tags
+
+      - name: Detect upstream changes & merge
+        id: merge
+        run: |
+          set +e
+          # 上游相对当前分支领先的提交数
+          AHEAD=$(git rev-list --count HEAD..upstream/master)
+          echo "upstream_ahead=$AHEAD"
+          if [ "$AHEAD" -eq 0 ]; then
+            echo "has_new=false" >> "$GITHUB_OUTPUT"
+            echo "上游无新提交，跳过合并"
+            exit 0
+          fi
+          echo "has_new=true" >> "$GITHUB_OUTPUT"
+
+          # 记录合并前版本（用于 changelog）
+          echo "prev_head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+          git merge --no-commit --no-ff upstream/master
+          MERGE_RC=$?
+          echo "merge_rc=$MERGE_RC"
+
+          CONFLICTS=$(git diff --name-only --diff-filter=U | wc -l)
+          echo "conflicts=$CONFLICTS"
+          if [ "$CONFLICTS" -gt 0 ]; then
+            echo "检测到 $CONFLICTS 个冲突文件，运行语义裁决器..."
+            python3 scripts/resolve_upstream_merge.py
+            RESOLVE_RC=$?
+            if [ "$RESOLVE_RC" -ne 0 ]; then
+              echo "::error::冲突自动裁决失败（rc=$RESOLVE_RC），需人工介入"
+              git merge --abort
+              exit 1
+            fi
+          fi
+
+          # merge 本身失败但无冲突（罕见）：中止
+          if [ "$MERGE_RC" -ne 0 ] && [ "$CONFLICTS" -eq 0 ]; then
+            echo "::error::merge 失败但无冲突文件，中止"
+            git merge --abort
+            exit 1
+          fi
+
+          git add -A
+          git commit -m "chore: 自动合并上游更新（$(git rev-parse --short upstream/master)）" \
+            -m "由 auto-merge-upstream 工作流自动生成；冲突经语义裁决保留我方同步改造与上游 bugfix。"
+          echo "merge_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Sync version from upstream
+        id: version
+        run: |
+          # 版本号跟随上游：从 upstream/master 提取 versionName/versionCode，
+          # 写入当前分支的 build.gradle.kts，但保留我方 applicationId 定制。
+          python3 - <<'PY'
+          import re, subprocess, pathlib
+
+          upstream = subprocess.check_output(
+              ["git", "show", "upstream/master:app/build.gradle.kts"], text=True
+          )
+          vn = re.search(r'versionName\s*=\s*"([^"]+)"', upstream)
+          vc = re.search(r'versionCode\s*=\s*(\d+)', upstream)
+          if not vn or not vc:
+              raise SystemExit("无法从上游提取版本号")
+
+          p = pathlib.Path("app/build.gradle.kts")
+          text = p.read_text(encoding="utf-8")
+          # 用函数式 replacement，避免 \1 后接数字被当成八进制转义（如 \1201 -> 'P1'）
+          text = re.sub(r'(versionName\s*=\s*)"[^"]+"', lambda m: m.group(1) + '"' + vn.group(1) + '"', text, count=1)
+          text = re.sub(r'(versionCode\s*=\s*)\d+', lambda m: m.group(1) + vc.group(1), text, count=1)
+          p.write_text(text, encoding="utf-8")
+          print(f"version synced: {vn.group(1)} ({vc.group(1)})")
+          PY
+          VERSION=$(sed -n 's/^ *versionName = "\(.*\)"/\1/p' app/build.gradle.kts)
+          VERSION_CODE=$(sed -n 's/^ *versionCode = \([0-9]*\)/\1/p' app/build.gradle.kts)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+
+          git add app/build.gradle.kts
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: 版本号跟随上游 ($VERSION / $VERSION_CODE)"
+          fi
+
+      - name: Set up JDK
+        if: ${{ steps.merge.outputs.has_new == 'true' || github.event_name == 'workflow_dispatch' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'jetbrains'
+          java-version: '21'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up pnpm
+        if: ${{ steps.merge.outputs.has_new == 'true' || github.event_name == 'workflow_dispatch' }}
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Set up Node
+        if: ${{ steps.merge.outputs.has_new == 'true' || github.event_name == 'workflow_dispatch' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web-ui/pnpm-lock.yaml
+
+      - name: Install web-ui dependencies
+        if: ${{ steps.merge.outputs.has_new == 'true' || github.event_name == 'workflow_dispatch' }}
+        working-directory: web-ui
+        run: pnpm install --frozen-lockfile
+
+      - name: Gradle cache
+        if: ${{ steps.merge.outputs.has_new == 'true' || github.event_name == 'workflow_dispatch' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+
+      - name: Prepare signing & services
+        if: ${{ steps.merge.outputs.has_new == 'true' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          echo "${{ secrets.KEY_BASE64 }}" | base64 -d > app/app.key
+          echo "${{ secrets.SIGNING_CONFIG }}" > local.properties
+          echo '${{ secrets.GOOGLE_SERVICES_JSON }}' > app/google-services.json
+
+      - name: Build release APK
+        if: ${{ steps.merge.outputs.has_new == 'true' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleGithubRelease
+
+      - name: Generate update manifest
+        if: ${{ steps.merge.outputs.has_new == 'true' || github.event_name == 'workflow_dispatch' }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          # 更新清单指向本仓库 Release，版本跟随上游。
+          REPO="mohuanmo/rikkahub"
+          python3 - "$VERSION" "$REPO" <<'PY'
+          import json, sys
+          version, repo = sys.argv[1], sys.argv[2]
+          base = f"https://github.com/{repo}/releases/latest/download"
+          data = {
+            "version": version,
+            "publishedAt": "",
+            "changelog": "双设备局域网 P2P 同步热备版；版本号跟随上游，下载链接指向本仓库 Releases。",
+            "downloads": [
+              {"name": f"rikkahub-{version}-arm64-v8a.apk", "url": f"{base}/rikkahub-{version}-arm64-v8a.apk", "size": ""},
+              {"name": f"rikkahub-{version}-x86_64.apk", "url": f"{base}/rikkahub-{version}-x86_64.apk", "size": ""},
+              {"name": f"rikkahub-{version}-universal.apk", "url": f"{base}/rikkahub-{version}-universal.apk", "size": ""},
+            ],
+          }
+          with open("update.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          print("update.json generated for", version)
+          PY
+          git add update.json app/build.gradle.kts
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: 刷新更新清单 ($VERSION)"
+          fi
+
+      - name: Push p2p-sync
+        if: ${{ steps.merge.outputs.has_new == 'true' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          git push origin HEAD:p2p-sync
+
+      - name: Prepare release assets
+        if: ${{ steps.merge.outputs.has_new == 'true' || github.event_name == 'workflow_dispatch' }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist
+          for abi in arm64-v8a x86_64 universal; do
+            cp "app/build/outputs/apk/github/release/app-github-${abi}-release.apk" \
+               "dist/rikkahub-${VERSION}-${abi}.apk"
+          done
+          cp app/build/outputs/mapping/githubRelease/mapping.txt "dist/mapping-${VERSION}.txt"
+          (cd dist && zip -j "mapping-${VERSION}.zip" "mapping-${VERSION}.txt" && rm "mapping-${VERSION}.txt")
+          ls -lh dist
+
+      - name: Publish release (正式包)
+        if: ${{ steps.merge.outputs.has_new == 'true' || github.event_name == 'workflow_dispatch' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          # 固定 tag：每次发布覆盖同一「最新正式包」，使 update.json 的
+          # releases/latest/download 链接稳定有效；同时避免触发上游 release.yml
+          # 的纯版本号 tag 规则（那条流水线会尝试发 Play，本定制版不使用）。
+          tag_name: p2p-sync-latest
+          name: 正式包 ${{ steps.version.outputs.version }}（跟随上游）
+          prerelease: false
+          draft: false
+          generate_release_notes: true
+          body: |
+            双设备局域网 P2P 同步热备正式包（版本跟随上游 `${{ steps.version.outputs.version }}`）。
+
+            - 自动合并上游更新，冲突经语义裁决（保留同步改造 + 上游 bugfix）
+            - 使用与本地相同的签名密钥
+            - 更新查询指向本仓库
+          files: dist/*

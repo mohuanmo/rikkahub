@@ -19,3 +19,7 @@ local.properties
 /sync_test/
 # 签名私钥：绝不入库，CI 走 Secrets
 /rikkahub-release.jks
+
+# Python 缓存（冲突裁决脚本测试产生）
+__pycache__/
+*.pyc
