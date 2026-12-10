@@ -548,7 +548,6 @@
   <string name="photo">صورة</string>
   <string name="pin_chat">تثبيت المحادثة</string>
   <string name="pinned_chats">المحادثات المثبتة</string>
-  <string name="placeholder_battery_level">مستوى البطارية</string>
   <string name="placeholder_char">اسم المساعد</string>
   <string name="placeholder_current_date">التاريخ</string>
   <string name="placeholder_device_info">معلومات الجهاز</string>
@@ -1934,4 +1933,11 @@
   <string name="setting_display_page_chat_scroll_mode_desc">أبقِ رسالتك في الأعلى، أو تابع الرد بالتمرير</string>
   <string name="setting_display_page_chat_scroll_mode_pin">تثبيت رسالتي</string>
   <string name="setting_display_page_chat_scroll_mode_follow">متابعة الرد</string>
+  <string name="setting_display_page_chain_of_thought_style_title">نمط التفكير &amp; خطوات الأدوات</string>
+  <string name="setting_display_page_chain_of_thought_style_card">بطاقة</string>
+  <string name="setting_display_page_chain_of_thought_style_text">نص</string>
+  <string name="chain_of_thought_summary_tools">الأدوات المستخدمة: %1$d</string>
+  <string name="chain_of_thought_summary_steps">الخطوات: %1$d</string>
+  <string name="setting_display_page_swipe_to_conversation_map_title">اسحب لليسار لعرض خريطة المحادثة</string>
+  <string name="setting_display_page_swipe_to_conversation_map_desc">اسحب لليسار في صفحة الدردشة لفتح خريطة المحادثة. أوقف التفعيل لتجنب فتحها عن غير قصد أثناء تمرير الصيغ أو التعليمات البرمجية</string>
 </resources>
