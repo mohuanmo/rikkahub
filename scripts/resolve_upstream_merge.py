@@ -39,9 +39,10 @@ OURS_OWNED_PREFIXES = (
     "app/src/test/java/me/rerere/rikkahub/web/routes/SyncPushResultTest.kt",
 )
 
-START = re.compile(r"^<<<<<<< ", re.M)
-MID = re.compile(r"^=======$", re.M)
-END = re.compile(r"^>>>>>>> ", re.M)
+# 必须匹配整行（含 HEAD / upstream/master 标签），否则标签会被当代码内容残留。
+START = re.compile(r"^<<<<<<<[^\n]*\n?", re.M)
+MID = re.compile(r"^=======[^\n]*\n?", re.M)
+END = re.compile(r"^>>>>>>>[^\n]*\n?", re.M)
 
 
 def run(args: list[str]) -> str:
@@ -102,7 +103,13 @@ def resolve_code_block(ours: list[str], theirs: list[str]) -> list[str]:
         key = line_key(line)
         if key and key in theirs_by_key:
             # 同一 key 双方都改：上游版本优先（含 bugfix），我方其余字段不受影响
-            result.append(theirs_by_key[key])
+            chosen = theirs_by_key[key]
+            # 若我方该行以逗号结尾（后面还有我方新增字段）而上 theirs 没有逗号，
+            # 补回逗号，否则 Kotlin 参数列表语法错误。保留原行尾换行符。
+            if line.rstrip().endswith(",") and not chosen.rstrip().endswith(","):
+                eol = "\n" if chosen.endswith("\n") else ""
+                chosen = chosen.rstrip() + "," + eol
+            result.append(chosen)
             consumed.add(key)
         else:
             result.append(line)

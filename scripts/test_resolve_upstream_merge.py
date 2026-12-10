@@ -66,8 +66,33 @@ def test_full_conflict_markers():
     merged, ok = resolve_generic(text, "app/src/main/java/Foo.kt")
     assert ok, "应能自动裁决"
     assert "<<<<<<<" not in merged and "=======" not in merged and ">>>>>>>" not in merged
+    # 关键：标记行的标签（HEAD / upstream/master）绝不能残留为代码
+    assert "HEAD" not in merged, "冲突标记 HEAD 残留"
+    assert "upstream/master" not in merged, "冲突标记 upstream/master 残留"
     assert "titleAt = x" in merged and "replaceLoneSurrogates" in merged
-    print("  [PASS] 完整冲突标记：解析与裁决正常")
+    print("  [PASS] 完整冲突标记：解析正常且标签无残留")
+
+
+def test_comma_preserved():
+    """场景：同 key 采用上游版本时，我方行尾逗号（后接新增字段）必须保留。"""
+    ours = [
+        "                messages = JsonInstant.encodeToString(node.messages),\n",
+        "                selectIndex = node.selectIndex,\n",
+        "                selectAt = node.selectAt,\n",
+    ]
+    theirs = [
+        "                messages = JsonInstant.encodeToString(node.messages).replaceLoneSurrogates(),\n",
+        "                selectIndex = node.selectIndex\n",
+    ]
+    merged_lines = resolve_code_block(ours, theirs)
+    merged = "".join(merged_lines)
+    assert "selectIndex = node.selectIndex," in merged, "selectIndex 行逗号丢失，会导致 Kotlin 编译失败"
+    assert "selectAt = node.selectAt," in merged
+    assert "replaceLoneSurrogates" in merged
+    # 每行必须独占一行，不能出现两行拼接
+    assert any(l.strip() == "selectIndex = node.selectIndex," for l in merged_lines), \
+        "selectIndex 行未独占一行"
+    print("  [PASS] 同 key 采用上游版本：我方行尾逗号已保留且行结构正确")
 
 
 def test_strings_union():
@@ -118,6 +143,7 @@ if __name__ == "__main__":
     test_upstream_only_addition()
     test_ours_only_addition()
     test_full_conflict_markers()
+    test_comma_preserved()
     test_strings_union()
     test_ours_owned_paths()
     test_add_delete_conflict()
