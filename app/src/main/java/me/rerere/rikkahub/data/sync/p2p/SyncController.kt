@@ -135,10 +135,13 @@ class SyncController(
             val isNewPeer = prev == null
             val endpointChanged = prev != null && (prev.address != p.address || prev.port != p.port)
             status.update { s ->
-                val peers = (s.peers.filter { it.name != p.name } + SyncStatus.Peer(
+                // 按稳定 deviceId 去重：同名设备/服务名变化都不会互相覆盖
+                val peers = (s.peers.filter { it.deviceId != p.deviceId } + SyncStatus.Peer(
                     p.name, p.deviceId, p.address, p.port, p.lastSeen
-                )).distinctBy { it.name }
-                s.copy(peers = peers, peerAlive = true)
+                )).distinctBy { it.deviceId }
+                // peerAlive 只反映"配对的对端"是否在线，不因发现陌生设备而误报在线
+                val pairedAlive = pairingStore.paired()?.peerId?.let { id -> peers.any { it.deviceId == id } } ?: false
+                s.copy(peers = peers, peerAlive = pairedAlive)
             }
             // 对端首次上线、或同设备换端口重启：都立即重连 + 对账，不等定时。
             val pairedId = pairingStore.paired()?.peerId
@@ -151,9 +154,9 @@ class SyncController(
                 client.scheduleReconcile(delayMs = 500L, force = true)
             }
         }
-        discovery.onPeerRemoved = { name ->
+        discovery.onPeerRemoved = { deviceId ->
             status.update { s ->
-                s.copy(peers = s.peers.filter { it.name != name }, peerAlive = false)
+                s.copy(peers = s.peers.filter { it.deviceId != deviceId }, peerAlive = false)
             }
         }
         val started = discovery.start(port = actualPort, deviceName = deviceName, deviceId = pairingStore.selfId)

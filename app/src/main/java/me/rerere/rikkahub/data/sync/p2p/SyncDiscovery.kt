@@ -20,8 +20,28 @@ import javax.jmdns.ServiceListener
 private const val TAG = "SyncDiscovery"
 /** 强制重解析周期：对端重启换随机端口后，靠它刷新 mDNS 缓存里的陈旧地址 */
 private const val REFRESH_INTERVAL_MS = 6_000L
+/**
+ * 主动枚举网络服务周期：mDNS 不保证晚加入设备的 announcement 能送达已经启动的监听端
+ * （Android 省电/组播锁释放/JmDNS 缓存都会丢），必须周期性主动 query，
+ * 否则 A 先开、B 十几分钟后才开时就永远发现不了，只能靠双方重启重新 addServiceListener。
+ */
+private const val ENUMERATE_INTERVAL_MS = 5_000L
 /** 连续重解析失败达到此次数即剔除陈旧 peer（约 36s），避免一直打旧端口超时 */
 private const val PEER_MAX_MISSES = 6
+
+/**
+ * 是否接受一条 mDNS 发现结果。
+ * - 空 deviceId：serviceAdded 阶段的 ServiceInfo 还没有 TXT 记录，此时的 id 为空，
+ *   不能入池（否则与配对 id 永不匹配，表现为"发现了设备但对端不可达"）；必须等 serviceResolved。
+ * - 自身设备：JmDNS 会把本机注册的服务也回报（组播回路/缓存），必须按稳定 deviceId 排除，
+ *   否则自己被当成 peer，trustedPeer 又匹配不到配对 id，状态在 alive/unreachable 之间抖动。
+ * - 无地址：没有 inetAddress 无法连接，同样不入池。
+ */
+internal fun shouldAcceptDiscoveredPeer(
+    deviceId: String,
+    hasAddress: Boolean,
+    selfId: String,
+): Boolean = deviceId.isNotBlank() && hasAddress && deviceId != selfId
 
 /**
  * 独立于 WebServer 的服务发现（坑位 PIT-013：必须显式 start()）。
@@ -45,9 +65,13 @@ class SyncDiscovery(
     private var jmdns: JmDNS? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var listener: ServiceListener? = null
+    /** 本机稳定 deviceId：用于把自己从发现结果里排除，避免自设备被当成对端 */
+    @Volatile
+    private var selfId: String = ""
     /** 内部作用域：仅服务于发现刷新循环，生命周期与 start/stop 一致，不对外注入 */
     private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var refreshJob: Job? = null
+    private var enumerateJob: Job? = null
     /** 每个 peer 连续重解析失败次数，用于剔除换了端口/已下线的陈旧记录 */
     private val peerMisses = mutableMapOf<String, Int>()
 
@@ -74,6 +98,7 @@ class SyncDiscovery(
             Log.w(TAG, "start: already started")
             return@withContext true
         }
+        selfId = deviceId
         try {
             val wifiManager = context.applicationContext
                 .getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -106,12 +131,19 @@ class SyncDiscovery(
             // 发现对端（坑位 PIT-013 的核心：显式 addServiceListener）
             val svcListener = object : ServiceListener {
                 override fun serviceAdded(event: ServiceEvent) {
-                    mdns.getServiceInfo(SERVICE_TYPE, event.name)?.let { updatePeer(it) }
+                    // serviceAdded 的 info 还没有 TXT 记录（拿不到 deviceId），此时入池会
+                    // 产生 id 为空的"假 peer"，与配对 id 永不匹配 → 对端不可达。
+                    // 主动请求完整解析，等 serviceResolved 再入池。
+                    mdns.requestServiceInfo(SERVICE_TYPE, event.name, true, 3_000L)
                 }
 
                 override fun serviceRemoved(event: ServiceEvent) {
-                    _peers.remove(event.name)
-                    onPeerRemoved?.invoke(event.name)
+                    // _peers 以 deviceId 为 key；serviceRemoved 只有 name，按 name 反查
+                    val removed = _peers.entries.firstOrNull { it.value.name == event.name }?.key
+                        ?: return
+                    _peers.remove(removed)
+                    peerMisses.remove(removed)
+                    onPeerRemoved?.invoke(removed)
                 }
 
                 override fun serviceResolved(event: ServiceEvent) {
@@ -123,6 +155,7 @@ class SyncDiscovery(
 
             started = true
             refreshJob = refreshScope.launch { refreshLoop() }
+            enumerateJob = refreshScope.launch { enumerateLoop() }
             Log.i(TAG, "start: registered $deviceName:$port id=$deviceId on $SERVICE_TYPE")
             true
         } catch (e: Exception) {
@@ -141,40 +174,70 @@ class SyncDiscovery(
         while (refreshScope.isActive) {
             delay(REFRESH_INTERVAL_MS)
             val mdns = jmdns ?: continue
-            val names = _peers.keys.toList()
-            for (name in names) {
+            // 以 deviceId 为 key，重解析仍按服务名（info.name）查
+            for ((id, peer) in _peers.toList()) {
                 val info = runCatching {
-                    mdns.getServiceInfo(SERVICE_TYPE, name, true, 2_000L)
+                    mdns.getServiceInfo(SERVICE_TYPE, peer.name, true, 2_000L)
                 }.getOrNull()
                 if (info == null || info.inetAddresses.isNullOrEmpty()) {
-                    val misses = (peerMisses[name] ?: 0) + 1
-                    peerMisses[name] = misses
-                    if (misses >= PEER_MAX_MISSES && _peers.remove(name) != null) {
-                        onPeerRemoved?.invoke(name)
-                        Log.w(TAG, "peer removed (stale): $name after $misses misses")
+                    val misses = (peerMisses[id] ?: 0) + 1
+                    peerMisses[id] = misses
+                    if (misses >= PEER_MAX_MISSES && _peers.remove(id) != null) {
+                        peerMisses.remove(id)
+                        onPeerRemoved?.invoke(id)
+                        Log.w(TAG, "peer removed (stale): ${peer.name} after $misses misses")
                     }
                     continue
                 }
-                peerMisses[name] = 0
+                peerMisses[id] = 0
                 updatePeer(info)
             }
         }
     }
 
+    /**
+     * 主动周期性枚举网络上的服务（list(type, timeout) 会发 mDNS 查询并等待响应）。
+     *
+     * 解决"A 先开、B 十几分钟后才开就发现不了"：mDNS 的 announcement 是尽力而为，
+     * 监听端若当时组播锁被释放或在省电，就收不到 B 的上线广播；只有重新查询才能拿到。
+     * 每轮对发现结果逐个 requestServiceInfo 拿完整 TXT（deviceId），再走 updatePeer 入池。
+     */
+    private suspend fun enumerateLoop() {
+        while (refreshScope.isActive) {
+            delay(ENUMERATE_INTERVAL_MS)
+            val mdns = jmdns ?: continue
+            val infos = runCatching {
+                mdns.list(SERVICE_TYPE, 2_000L)
+            }.getOrDefault(emptyArray())
+            for (info in infos) {
+                // list 返回的 info 可能尚无完整 TXT，主动请求解析拿 deviceId
+                val resolved = if (info.getPropertyString(TXT_DEVICE_ID).isNullOrBlank()) {
+                    runCatching { mdns.getServiceInfo(SERVICE_TYPE, info.name, true, 2_000L) }.getOrNull()
+                } else info
+                if (resolved != null) updatePeer(resolved)
+            }
+        }
+    }
+
     private fun updatePeer(info: javax.jmdns.ServiceInfo) {
-        val addr = info.inetAddresses?.firstOrNull()?.hostAddress ?: return
+        val addr = info.inetAddresses?.firstOrNull()?.hostAddress
+        val deviceId = info.getPropertyString(TXT_DEVICE_ID).orEmpty()
+        // 自设备 / 空 id / 无地址 一律不入池：
+        // 自设备会造成"发现设备但对端不可达"，空 id 是 serviceAdded 未解析完的中间态。
+        if (!shouldAcceptDiscoveredPeer(deviceId, addr != null, selfId)) return
         val peer = PeerInfo(
             name = info.name,
-            deviceId = info.getPropertyString(TXT_DEVICE_ID).orEmpty(),
-            address = addr,
+            deviceId = deviceId,
+            address = addr!!,
             port = info.port,
         )
-        val prev = _peers[info.name]
-        // 幂等：地址/端口/身份都没变就不回调，避免 6s 一次的重解析反复触发 UI 刷新与对账
-        if (prev != null && prev.address == peer.address && prev.port == peer.port && prev.deviceId == peer.deviceId) {
+        // key 用稳定 deviceId 而非可能被改的服务名：两台设备同名也不会互相覆盖
+        val prev = _peers[deviceId]
+        // 幂等：地址/端口/名字都没变就不回调，避免周期性重解析反复触发 UI 刷新与对账
+        if (prev != null && prev.address == peer.address && prev.port == peer.port && prev.name == peer.name) {
             return
         }
-        _peers[info.name] = peer
+        _peers[deviceId] = peer
         onPeerChanged?.invoke(peer)
         if (prev != null) {
             Log.i(TAG, "peer updated: ${peer.name}@${peer.address}:${peer.port} (was ${prev.address}:${prev.port})")
@@ -186,6 +249,8 @@ class SyncDiscovery(
     suspend fun stop() = withContext(Dispatchers.IO) {
         refreshJob?.cancel()
         refreshJob = null
+        enumerateJob?.cancel()
+        enumerateJob = null
         peerMisses.clear()
         runCatching {
             listener?.let { jmdns?.removeServiceListener(SERVICE_TYPE, it) }
