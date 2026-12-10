@@ -1,22 +1,22 @@
 {
-  "version": "3.3.3",
-  "publishedAt": "2026-12-06T00:00:00Z",
-  "changelog": "双设备局域网 P2P 同步热备版（含生成队列加固与设备发现修复）。更新清单由 auto-release 工作流在每次正式包发布后自动刷新，版本号跟随上游。",
+  "version": "3.3.4",
+  "publishedAt": "",
+  "changelog": "双设备局域网 P2P 同步热备版；版本号跟随上游，下载链接指向本仓库 Releases。",
   "downloads": [
     {
-      "name": "rikkahub-3.3.3-arm64-v8a.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-arm64-v8a.apk",
-      "size": "16 MB"
+      "name": "rikkahub-3.3.4-arm64-v8a.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.3.4-arm64-v8a.apk",
+      "size": ""
     },
     {
-      "name": "rikkahub-3.3.3-x86_64.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-x86_64.apk",
-      "size": "16 MB"
+      "name": "rikkahub-3.3.4-x86_64.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.3.4-x86_64.apk",
+      "size": ""
     },
     {
-      "name": "rikkahub-3.3.3-universal.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-universal.apk",
-      "size": "19 MB"
+      "name": "rikkahub-3.3.4-universal.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.3.4-universal.apk",
+      "size": ""
     }
   ]
 }
