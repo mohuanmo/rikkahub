@@ -1,21 +1,21 @@
 {
   "version": "3.3.4",
   "publishedAt": "",
-  "changelog": "双设备局域网 P2P 同步热备版；版本号跟随上游，下载链接指向本仓库 Releases。",
+  "changelog": "合并上游最新改动（ef18caf8）：\n\n- ef18caf8 chore(provider): 移除内置 AiHubMix 提供商\n- 38da3b04 feat(provider): 内置 Sean AI 提供商",
   "downloads": [
     {
-      "name": "rikkahub-3.3.4-arm64-v8a.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.3.4-arm64-v8a.apk",
+      "name": "rikkahub-3.3.4-ef18caf8-arm64-v8a.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.3.4-ef18caf8-arm64-v8a.apk",
       "size": ""
     },
     {
-      "name": "rikkahub-3.3.4-x86_64.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.3.4-x86_64.apk",
+      "name": "rikkahub-3.3.4-ef18caf8-x86_64.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.3.4-ef18caf8-x86_64.apk",
       "size": ""
     },
     {
-      "name": "rikkahub-3.3.4-universal.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.3.4-universal.apk",
+      "name": "rikkahub-3.3.4-ef18caf8-universal.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.3.4-ef18caf8-universal.apk",
       "size": ""
     }
   ]
