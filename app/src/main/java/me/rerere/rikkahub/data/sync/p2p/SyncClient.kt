@@ -21,6 +21,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.data.db.entity.SyncEventEntity
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -31,6 +32,7 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.KSerializer
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -59,6 +61,14 @@ private const val TAG = "SyncClient"
  */
 private const val RECONCILE_INTERVAL_MS = 3_000L
 private const val CHUNK_SIZE = 50
+/**
+ * 同一轮对账内并行处理不同对话的 worker 数。
+ * 选择 3：两台手机双端热备场景下足够加速，又不会把对端 Ktor/Room 打爆。
+ * 同一对话内部仍然按 chunk index 串行，避免并发 merge 同一分支造成顺序问题。
+ */
+private const val MAX_PARALLEL_SYNC_WORKERS = 3
+/** 单轮对账看门狗：HTTP 层已有超时，这里兜底防止任何异常挂起把串行门永久占住。 */
+private const val RECONCILE_WATCHDOG_MS = 5 * 60_000L
 
 /**
  * 同步客户端：定时摘要对账 + 按需分块传输 + 流式实时推送 + ACK 补差。
@@ -130,8 +140,17 @@ class SyncClient(
             try {
                 do {
                     reconcileQueued.set(false)
-                    runCatching { reconcileOnce() }
-                        .onFailure { Log.w(TAG, "reconcile error", it) }
+                    runCatching {
+                        val finished = withTimeoutOrNull(RECONCILE_WATCHDOG_MS) { reconcileOnce() }
+                        if (finished == null) {
+                            val message = "同步超时，已自动释放任务槽"
+                            Log.e(TAG, message)
+                            status.update { s ->
+                                s.copy(syncing = false, stats = s.stats.copy(lastError = message))
+                            }
+                            progress(SyncStatus.SyncPhase.ERROR, 0, 0, message)
+                        }
+                    }.onFailure { Log.w(TAG, "reconcile error", it) }
                 } while (reconcileQueued.get())
             } finally {
                 // 先取出排队标志再放行，避免触发刚好落在循环判断与 finally 之间被吞掉
@@ -184,11 +203,13 @@ class SyncClient(
         detail: String = "",
     ) {
         status.update { s ->
+            val percent = syncProgressPercent(phase, completed, total, s.progress.percent)
             if (s.progress.phase == phase &&
                 s.progress.completed == completed &&
                 s.progress.total == total &&
-                s.progress.detail == detail
-            ) s else s.copy(progress = SyncStatus.SyncProgress(phase, completed, total, detail))
+                s.progress.detail == detail &&
+                s.progress.percent == percent
+            ) s else s.copy(progress = SyncStatus.SyncProgress(phase, completed, total, detail, percent))
         }
     }
 
@@ -489,7 +510,8 @@ class SyncClient(
         val peer = trustedPeer()
         if (peer == null) {
             Log.w(TAG, "reconcile: paired peer not online")
-            status.update { it.copy(syncing = false, peerAlive = false) }
+            status.update { it.copy(syncing = false) }
+            // 对账失败不改 peerAlive：在线与否由心跳去抖器裁决，避免同步阶段污染心跳显示。
             progress(SyncStatus.SyncPhase.ERROR, 0, 0, "已配对设备不在线")
             return false
         }
@@ -498,7 +520,7 @@ class SyncClient(
         status.update {
             it.copy(
                 syncing = true,
-                progress = SyncStatus.SyncProgress(SyncStatus.SyncPhase.SUMMARY, 0, 1, "准备交换摘要"),
+                progress = SyncStatus.SyncProgress(SyncStatus.SyncPhase.SUMMARY, 0, 1, "准备交换摘要", 0),
                 peers = discovery.peers.values.map { p ->
                     SyncStatus.Peer(p.name, p.deviceId, p.address, p.port, p.lastSeen)
                 },
@@ -531,9 +553,10 @@ class SyncClient(
                 if (count > 0) d to count else null
             }
             val pullTotal = pullPlans.sumOf { it.second }
-            var pullDone = 0
+            val pullDone = AtomicInteger(0)
             if (pullTotal > 0) progress(SyncStatus.SyncPhase.PULL, 0, pullTotal, "准备拉取")
-            for ((d, count) in pullPlans) {
+            // 不同对话可并行拉取；同一对话内部按 index 串行，避免同分支 chunks 乱序落库。
+            pullPlans.mapLimited(MAX_PARALLEL_SYNC_WORKERS) { (d, count) ->
                 for (i in 0 until count) {
                     val chunk = encGet(
                         "$baseUrl/chunk?id=${d.conversationId}&index=$i&size=$CHUNK_SIZE",
@@ -547,8 +570,8 @@ class SyncClient(
                         Log.w(TAG, "merge rejected: ${ack.message}")
                         break
                     }
-                    pullDone++
-                    progress(SyncStatus.SyncPhase.PULL, pullDone, pullTotal, "${d.title} ${i + 1}/$count")
+                    val done = pullDone.incrementAndGet()
+                    progress(SyncStatus.SyncPhase.PULL, done, pullTotal, "${d.title} ${i + 1}/$count")
                 }
             }
 
@@ -556,9 +579,10 @@ class SyncClient(
             val toPush = diffs.filter { it.kind == DiffKindDto.MISSING_ON_PEER }
             val pushPlans = toPush.map { d -> d to mergeService.chunkCountOf(d.conversationId, CHUNK_SIZE) }
             val pushTotal = pushPlans.sumOf { it.second }
-            var pushDone = 0
+            val pushDone = AtomicInteger(0)
             if (pushTotal > 0) progress(SyncStatus.SyncPhase.PUSH, 0, pushTotal, "准备推送")
-            for ((d, count) in pushPlans) {
+            // 推送同样按对话并行；chunkOf 对每个会话内部仍按 index 顺序读取。
+            pushPlans.mapLimited(MAX_PARALLEL_SYNC_WORKERS) { (d, count) ->
                 for (i in 0 until count) {
                     val chunk = mergeService.chunkOf(d.conversationId, i, CHUNK_SIZE) ?: break
                     val ack = encPost(
@@ -569,8 +593,8 @@ class SyncClient(
                         Log.w(TAG, "push rejected: ${ack.message}")
                         break
                     }
-                    pushDone++
-                    progress(SyncStatus.SyncPhase.PUSH, pushDone, pushTotal, "${d.title} ${i + 1}/$count")
+                    val done = pushDone.incrementAndGet()
+                    progress(SyncStatus.SyncPhase.PUSH, done, pushTotal, "${d.title} ${i + 1}/$count")
                 }
             }
 
@@ -607,7 +631,6 @@ class SyncClient(
             status.update { s ->
                 s.copy(
                     syncing = false,
-                    peerAlive = true,
                     diffs = remainingDiffs,
                     stats = s.stats.copy(lastSyncAt = System.currentTimeMillis(), lastError = ""),
                 )

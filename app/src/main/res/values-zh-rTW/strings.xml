@@ -1976,6 +1976,7 @@
   <string name="setting_page_sync_progress_verify">校驗收斂</string>
   <string name="setting_page_sync_progress_done">已完成</string>
   <string name="setting_page_sync_progress_error">錯誤</string>
+  <string name="setting_page_sync_progress_percent">%1$d%%</string>
   <string name="setting_page_sync_delete_notice">對端已標記刪除這些對話，是否同步刪除？</string>
   <string name="setting_page_sync_delete_confirm">同步刪除</string>
   <string name="setting_page_sync_delete_ignore">忽略</string>
@@ -1985,6 +1986,7 @@
   <string name="setting_page_sync_state_standby">待機</string>
   <string name="setting_page_sync_last_sync">上次同步</string>
   <string name="setting_page_sync_last_sync_never">從未</string>
+  <string name="setting_page_sync_last_sync_done">已完成 · 剩餘差異 %1$d</string>
   <string name="setting_page_sync_stats">已合併 / 區塊 / 串流</string>
   <string name="setting_page_sync_now">立即同步</string>
   <string name="setting_page_sync_now_running">同步中…</string>

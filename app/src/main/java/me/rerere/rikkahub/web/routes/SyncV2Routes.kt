@@ -247,6 +247,7 @@ fun Route.syncV2Routes(
                     isActive = s.isActive,
                     heartbeatStatus = s.heartbeatStatus,
                     syncing = s.syncing,
+                    progressPercent = s.progress.percent,
                     diffs = s.diffs.map {
                         DiffViewDto(it.conversationId, it.title, it.kind.name, it.updateAt, it.nodeCount)
                     },
@@ -298,6 +299,7 @@ data class StatusResponseDto(
     val isActive: Boolean,
     val heartbeatStatus: String,
     val syncing: Boolean,
+    val progressPercent: Int = 0,
     val diffs: List<DiffViewDto>,
     val conversationsMerged: Long,
     val chunksTransferred: Long,

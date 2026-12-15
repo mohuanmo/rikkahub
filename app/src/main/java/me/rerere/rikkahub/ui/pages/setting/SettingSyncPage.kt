@@ -467,23 +467,16 @@ fun SettingSyncPage() {
                                 SyncStatus.SyncPhase.DONE -> stringResource(R.string.setting_page_sync_progress_done)
                                 SyncStatus.SyncPhase.ERROR -> stringResource(R.string.setting_page_sync_progress_error)
                             }
-                            val indeterminate = p.phase == SyncStatus.SyncPhase.SUMMARY ||
-                                p.phase == SyncStatus.SyncPhase.DIFF ||
-                                p.phase == SyncStatus.SyncPhase.VERIFY
+                            val percent = p.percent.coerceIn(0, 100)
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("$phaseText · ${p.detail}")
-                                if (p.total > 0) {
-                                    LinearProgressIndicator(
-                                        progress = { (p.completed.toFloat() / p.total).coerceIn(0f, 1f) },
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                    Text(
-                                        "${p.completed}/${p.total}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                } else if (indeterminate) {
-                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                                }
+                                Text(
+                                    "${stringResource(R.string.setting_page_sync_progress_percent, percent)} · " +
+                                        "$phaseText · ${p.detail}"
+                                )
+                                LinearProgressIndicator(
+                                    progress = { percent / 100f },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
                             }
                         },
                     )
@@ -506,7 +499,10 @@ fun SettingSyncPage() {
                                 if (ts <= 0L) stringResource(R.string.setting_page_sync_last_sync_never)
                                 else java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
                                     .format(java.util.Date(ts)) +
-                                    "  ·  ${statusState.stats.conversationsMerged} / ${statusState.stats.chunksTransferred} / ${statusState.stats.streamEventsPushed}"
+                                    "  ·  " + stringResource(
+                                        R.string.setting_page_sync_last_sync_done,
+                                        statusState.diffs.size,
+                                    )
                             )
                         },
                     )

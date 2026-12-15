@@ -1978,6 +1978,7 @@
   <string name="setting_page_sync_progress_verify">Verifying</string>
   <string name="setting_page_sync_progress_done">Done</string>
   <string name="setting_page_sync_progress_error">Error</string>
+  <string name="setting_page_sync_progress_percent">%1$d%%</string>
   <string name="setting_page_sync_delete_notice">Peer marked these conversations as deleted</string>
   <string name="setting_page_sync_delete_confirm">Delete here too</string>
   <string name="setting_page_sync_delete_ignore">Ignore</string>
@@ -1987,6 +1988,7 @@
   <string name="setting_page_sync_state_standby">Standby</string>
   <string name="setting_page_sync_last_sync">Last sync</string>
   <string name="setting_page_sync_last_sync_never">Never</string>
+  <string name="setting_page_sync_last_sync_done">Completed · %1$d difference(s) left</string>
   <string name="setting_page_sync_stats">Synced / chunks / stream</string>
   <string name="setting_page_sync_now">Sync now</string>
   <string name="setting_page_sync_now_running">Syncing…</string>

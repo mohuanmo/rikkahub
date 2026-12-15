@@ -139,9 +139,9 @@ class SyncController(
                 val peers = (s.peers.filter { it.deviceId != p.deviceId } + SyncStatus.Peer(
                     p.name, p.deviceId, p.address, p.port, p.lastSeen
                 )).distinctBy { it.deviceId }
-                // peerAlive 只反映"配对的对端"是否在线，不因发现陌生设备而误报在线
-                val pairedAlive = pairingStore.paired()?.peerId?.let { id -> peers.any { it.deviceId == id } } ?: false
-                s.copy(peers = peers, peerAlive = pairedAlive)
+                // mDNS 只维护 peers 列表；peerAlive 由 FailoverController 的去抖心跳唯一裁决，
+                // 避免“发现瞬间=true、下一次心跳失败=false”的高频抖动。
+                s.copy(peers = peers)
             }
             // 对端首次上线、或同设备换端口重启：都立即重连 + 对账，不等定时。
             val pairedId = pairingStore.paired()?.peerId
@@ -155,9 +155,9 @@ class SyncController(
             }
         }
         discovery.onPeerRemoved = { deviceId ->
-            status.update { s ->
-                s.copy(peers = s.peers.filter { it.deviceId != deviceId }, peerAlive = false)
-            }
+            // 只从发现池移除；心跳连续的失败计数会在去抖后把 peerAlive 置 false。
+            // 这里不能立即写 false，否则 mDNS 缓存刷新一次就会让设置页心跳闪一下。
+            status.update { s -> s.copy(peers = s.peers.filter { it.deviceId != deviceId }) }
         }
         val started = discovery.start(port = actualPort, deviceName = deviceName, deviceId = pairingStore.selfId)
         if (!started) {

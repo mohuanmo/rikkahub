@@ -13,6 +13,55 @@ import me.rerere.rikkahub.data.datastore.SyncRole
 private const val TAG = "FailoverController"
 
 /**
+ * 心跳状态去抖器：只有连续成功/失败达到阈值才翻转在线状态。
+ *
+ * 为什么需要：同步期间 mDNS 发现回调、对账成功/失败、HTTP 心跳各写一次 peerAlive，
+ * 单次心跳抖动或 discovery 缓存刷新就会把 UI 从“在线/不可达”来回切。
+ * 这里把在线判定收敛成单一状态机：心跳连续 [SUCCESS_THRESHOLD] 次成功才上线，
+ * 连续 [FAILURE_THRESHOLD] 次失败才下线，中间态保持前一次结论。
+ */
+internal class PeerPresenceTracker(
+    private val successThreshold: Int = SUCCESS_THRESHOLD,
+    private val failureThreshold: Int = FAILURE_THRESHOLD,
+) {
+    var isOnline: Boolean = false
+        private set
+
+    private var consecutiveSuccesses: Int = 0
+    private var consecutiveFailures: Int = 0
+
+    /** 返回在线状态是否发生变化。 */
+    fun onProbe(alive: Boolean): Boolean {
+        val before = isOnline
+        if (alive) {
+            consecutiveFailures = 0
+            consecutiveSuccesses++
+            if (consecutiveSuccesses >= successThreshold) {
+                isOnline = true
+            }
+        } else {
+            consecutiveSuccesses = 0
+            consecutiveFailures++
+            if (consecutiveFailures >= failureThreshold) {
+                isOnline = false
+            }
+        }
+        return before != isOnline
+    }
+
+    fun reset() {
+        isOnline = false
+        consecutiveSuccesses = 0
+        consecutiveFailures = 0
+    }
+
+    companion object {
+        const val SUCCESS_THRESHOLD = 2
+        const val FAILURE_THRESHOLD = 3
+    }
+}
+
+/**
  * 心跳与故障接管。
  *
  * - 双方互发心跳；超时用「差异化超时」：主设备超时更短、备设备更长，
@@ -43,6 +92,7 @@ class FailoverController(
     @Volatile
     private var running = false
     private val missSeconds = java.util.concurrent.atomic.AtomicInteger(0)
+    private val presence = PeerPresenceTracker()
 
     fun start() {
         if (running) return
@@ -51,21 +101,26 @@ class FailoverController(
             while (isActive && running) {
                 val alive = runCatching { heartbeat() }.getOrDefault(false)
                 val now = System.currentTimeMillis()
+                val changed = presence.onProbe(alive)
+                if (changed) {
+                    Log.i(TAG, "peer presence changed: ${if (presence.isOnline) "online" else "offline"}")
+                }
                 val (primaryTimeout, secondaryTimeout) = timeoutSec()
                 val myTimeout = when (role()) {
                     SyncRole.PRIMARY -> primaryTimeout
                     SyncRole.SECONDARY -> secondaryTimeout
                     SyncRole.AUTO -> secondaryTimeout // 自动模式取较长者，更保守
                 }
+                // peerAlive 只由去抖后的心跳状态决定；discovery / 对账结果不再覆盖它。
                 _state.value = _state.value.copy(
-                    peerAlive = alive,
+                    peerAlive = presence.isOnline,
                     lastHeartbeatAt = now,
-                    status = if (alive) "healthy" else "peer_unreachable",
+                    status = if (presence.isOnline) "healthy" else "peer_unreachable",
                 )
 
-                if (!alive) {
-                    // 连续探测失败计数由 onMiss 累积；简化实现：单次超时不立即接管，
-                    // 需连续多次（myTimeout 秒）才升级，进一步防抖动误判。
+                if (!presence.isOnline) {
+                    // 去抖后才开始累计接管计时：单次超时既不会把 UI 打成不可达，
+                    // 也不会触发 epoch +1，避免同步期间网络抖动造成双主切换。
                     val missed = missSeconds.addAndGet(HEARTBEAT_INTERVAL_SEC)
                     if (missed >= myTimeout) {
                         if (!_state.value.isActive) {
@@ -89,6 +144,8 @@ class FailoverController(
     fun stop() {
         running = false
         missSeconds.set(0)
+        presence.reset()
+        _state.value = _state.value.copy(peerAlive = false, status = "idle")
     }
 
     fun markActive(epoch: Int) {

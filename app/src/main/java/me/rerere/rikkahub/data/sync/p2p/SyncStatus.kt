@@ -3,6 +3,7 @@ package me.rerere.rikkahub.data.sync.p2p
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 /**
  * 双设备同步的可观测状态。设置页连接状态卡片读取这里。
@@ -37,6 +38,8 @@ class SyncStatus {
         val completed: Int = 0,
         val total: Int = 0,
         val detail: String = "",
+        /** 整轮同步的累计百分比（0-100），UI 直接显示它，不再显示三段计数。 */
+        val percent: Int = 0,
     )
 
     data class ConversationDiff(
@@ -92,18 +95,50 @@ class SyncStatus {
     val state: StateFlow<State> = _state.asStateFlow()
 
     fun update(transform: (State) -> State) {
-        _state.value = transform(_state.value)
+        // 并发拉取/推送 + 心跳线程都会写状态；必须用 StateFlow 的原子 update，
+        // 否则两个线程同时读旧值再写回会互相覆盖（进度倒退、心跳丢失）。
+        _state.update { transform(it) }
     }
 
     fun addDeleteNotice(notice: DeletedNotice) {
-        _state.value = _state.value.copy(
-            pendingDeletes = (_state.value.pendingDeletes + notice).distinctBy { it.conversationId }
-        )
+        _state.update { s ->
+            s.copy(pendingDeletes = (s.pendingDeletes + notice).distinctBy { it.conversationId })
+        }
     }
 
     fun removeDeleteNotice(conversationId: String) {
-        _state.value = _state.value.copy(
-            pendingDeletes = _state.value.pendingDeletes.filterNot { it.conversationId == conversationId }
-        )
+        _state.update { s ->
+            s.copy(pendingDeletes = s.pendingDeletes.filterNot { it.conversationId == conversationId })
+        }
+    }
+}
+
+/**
+ * 把阶段进度折算成整轮百分比。
+ *
+ * 权重：摘要 0-5%，差异 5-10%，拉取 10-50%，推送 50-85%，校验 85-99%，完成 100%。
+ * 单调递增：并发拉取/推送多个对话时，慢任务完成的 detail 可能交错，但百分比绝不倒退。
+ */
+internal fun syncProgressPercent(
+    phase: SyncStatus.SyncPhase,
+    completed: Int,
+    total: Int,
+    previous: Int,
+): Int {
+    val fraction = if (total > 0) (completed.toFloat() / total).coerceIn(0f, 1f) else 0f
+    val raw = when (phase) {
+        SyncStatus.SyncPhase.IDLE -> 0
+        SyncStatus.SyncPhase.SUMMARY -> 5
+        SyncStatus.SyncPhase.DIFF -> 10
+        SyncStatus.SyncPhase.PULL -> (10 + fraction * 40).toInt()
+        SyncStatus.SyncPhase.PUSH -> (50 + fraction * 35).toInt()
+        SyncStatus.SyncPhase.VERIFY -> (85 + fraction * 14).toInt()
+        SyncStatus.SyncPhase.DONE -> 100
+        SyncStatus.SyncPhase.ERROR -> previous
+    }
+    return when (phase) {
+        SyncStatus.SyncPhase.IDLE -> 0
+        SyncStatus.SyncPhase.DONE -> 100
+        else -> maxOf(raw, previous.coerceIn(0, 100))
     }
 }

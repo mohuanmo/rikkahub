@@ -13,6 +13,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.InetAddress
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import javax.jmdns.JmDNS
 import javax.jmdns.ServiceEvent
 import javax.jmdns.ServiceListener
@@ -73,9 +75,10 @@ class SyncDiscovery(
     private var refreshJob: Job? = null
     private var enumerateJob: Job? = null
     /** 每个 peer 连续重解析失败次数，用于剔除换了端口/已下线的陈旧记录 */
-    private val peerMisses = mutableMapOf<String, Int>()
+    private val peerMisses = ConcurrentHashMap<String, AtomicInteger>()
 
-    private val _peers = mutableMapOf<String, PeerInfo>()
+    /** mDNS 回调、刷新协程、同步客户端会跨线程读写；用并发 Map 避免 ConcurrentModificationException */
+    private val _peers = ConcurrentHashMap<String, PeerInfo>()
     val peers: Map<String, PeerInfo> get() = _peers
 
     data class PeerInfo(
@@ -180,8 +183,7 @@ class SyncDiscovery(
                     mdns.getServiceInfo(SERVICE_TYPE, peer.name, true, 2_000L)
                 }.getOrNull()
                 if (info == null || info.inetAddresses.isNullOrEmpty()) {
-                    val misses = (peerMisses[id] ?: 0) + 1
-                    peerMisses[id] = misses
+                    val misses = peerMisses.computeIfAbsent(id) { AtomicInteger(0) }.incrementAndGet()
                     if (misses >= PEER_MAX_MISSES && _peers.remove(id) != null) {
                         peerMisses.remove(id)
                         onPeerRemoved?.invoke(id)
@@ -189,7 +191,7 @@ class SyncDiscovery(
                     }
                     continue
                 }
-                peerMisses[id] = 0
+                peerMisses[id]?.set(0)
                 updatePeer(info)
             }
         }
