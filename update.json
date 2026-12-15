@@ -1,21 +1,21 @@
 {
-  "version": "3.3.4",
+  "version": "3.4.0",
   "publishedAt": "",
-  "changelog": "合并上游最新改动（ef18caf8）：\n\n- ef18caf8 chore(provider): 移除内置 AiHubMix 提供商\n- 38da3b04 feat(provider): 内置 Sean AI 提供商",
+  "changelog": "合并上游最新改动（3e5c0f2）：\n\n- 3e5c0f2 feat(provider): 内置并推荐砂糖酒馆提供商\n- 526cc33 fix(provider): Codex 客户端版本升到 0.177.4\n- 077924a chore: bump version to 3.4.0\n- 4e57c83 feat(chat): 用量详情改为底部 Sheet 显示\n- af8901e fix(a11y): 本地化 TalkBack 朗读的英文标签\n- 9d93b25 fix(chat): 导出多选工具栏补充无障碍播报和按钮标签\n- 1af0dbd fix(search): 修复大段 Custom JS 脚本编辑时卡死\n- 3fd69c8 feat(chat): 新增 IM 模式首页，会话不再按助手拆分 (#2432)",
   "downloads": [
     {
-      "name": "rikkahub-3.3.4-ef18caf8-arm64-v8a.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.3.4-ef18caf8-arm64-v8a.apk",
+      "name": "rikkahub-3.4.0-3e5c0f2-arm64-v8a.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-3e5c0f2-arm64-v8a.apk",
       "size": ""
     },
     {
-      "name": "rikkahub-3.3.4-ef18caf8-x86_64.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.3.4-ef18caf8-x86_64.apk",
+      "name": "rikkahub-3.4.0-3e5c0f2-x86_64.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-3e5c0f2-x86_64.apk",
       "size": ""
     },
     {
-      "name": "rikkahub-3.3.4-ef18caf8-universal.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.3.4-ef18caf8-universal.apk",
+      "name": "rikkahub-3.4.0-3e5c0f2-universal.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-3e5c0f2-universal.apk",
       "size": ""
     }
   ]
