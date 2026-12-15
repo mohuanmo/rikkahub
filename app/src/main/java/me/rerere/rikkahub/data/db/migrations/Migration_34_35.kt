@@ -3,51 +3,70 @@ package me.rerere.rikkahub.data.db.migrations
 import android.util.Log
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.data.db.DatabaseMigrationTracker
+import me.rerere.rikkahub.data.model.conversationPreview
+import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.rikkahub.utils.replaceLoneSurrogates
+import me.rerere.rikkahub.utils.splitSqliteMergedSurrogates
 
 private const val TAG = "Migration_34_35"
 
+// 往前最多看几个节点找有文字的消息；再往前还找不到就留空，下次保存会话时会重新计算
+private const val LOOKBACK_NODES = 8
+
 /**
- * 34 -> 35：新增双设备同步日志表与 ACK 游标表。
+ * 会话表新增 preview 列（最后一条消息摘要），并给已有会话补上。
  *
- * 只建新表与索引，不改动任何已有表的字段，保证原版官方备份 ZIP 恢复后
- * Room migration 链照常工作（原版备份不含新表，迁移时从空表开始）。
+ * 之后每次保存会话都会重新计算，这里只处理升级前就存在的会话。
+ * 每个会话只按 (conversation_id, node_index) 索引倒序取最后几个节点，不读整段对话。
  */
 val Migration_34_35 = object : Migration(34, 35) {
     override fun migrate(db: SupportSQLiteDatabase) {
-        Log.i(TAG, "migrate: 34 -> 35 (sync tables)")
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS `sync_event` (
-                `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
-                `epoch` INTEGER NOT NULL,
-                `seq` INTEGER NOT NULL,
-                `session_id` TEXT NOT NULL,
-                `kind` TEXT NOT NULL,
-                `payload` TEXT NOT NULL,
-                `device` TEXT NOT NULL,
-                `path` TEXT NOT NULL DEFAULT '',
-                `sandbox` INTEGER NOT NULL DEFAULT 0,
-                `ts` INTEGER NOT NULL
-            )
-            """.trimIndent()
-        )
-        db.execSQL(
-            "CREATE UNIQUE INDEX IF NOT EXISTS `index_sync_event_epoch_seq_session_id` " +
-                "ON `sync_event` (`epoch`, `seq`, `session_id`)"
-        )
-        db.execSQL(
-            "CREATE INDEX IF NOT EXISTS `index_sync_event_ts` ON `sync_event` (`ts`)"
-        )
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS `sync_cursor` (
-                `peer_id` TEXT NOT NULL,
-                `epoch` INTEGER NOT NULL,
-                `acked_seq` INTEGER NOT NULL,
-                PRIMARY KEY (`peer_id`, `epoch`)
-            )
-            """.trimIndent()
-        )
-        Log.i(TAG, "migrate: 34 -> 35 success")
+        Log.i(TAG, "migrate: start migrate from 34 to 35 (conversation preview)")
+        DatabaseMigrationTracker.onMigrationStart(34, 35)
+        try {
+            db.execSQL("ALTER TABLE `ConversationEntity` ADD COLUMN `preview` TEXT NOT NULL DEFAULT ''")
+
+            val ids = db.query("SELECT id FROM ConversationEntity").use { cursor ->
+                buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
+            }
+            var filled = 0
+            ids.forEach { id ->
+                val preview = runCatching { previewOf(db, id) }
+                    .onFailure { Log.w(TAG, "migrate: skip conversation $id", it) }
+                    .getOrNull()
+                    .orEmpty()
+                if (preview.isNotEmpty()) {
+                    db.execSQL("UPDATE ConversationEntity SET preview = ? WHERE id = ?", arrayOf(preview, id))
+                    filled++
+                }
+            }
+            Log.i(TAG, "migrate: migrate from 34 to 35 success ($filled/${ids.size} previews)")
+        } finally {
+            DatabaseMigrationTracker.onMigrationEnd()
+        }
     }
+
+    private fun previewOf(db: SupportSQLiteDatabase, conversationId: String): String {
+        // 最新的节点在前，每个节点取当前选中的那条消息
+        val messages = db.query(
+            "SELECT messages, select_index FROM message_node WHERE conversation_id = ? " +
+                "ORDER BY node_index DESC LIMIT $LOOKBACK_NODES",
+            arrayOf(conversationId),
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    decodeMessages(cursor.getString(0))?.getOrNull(cursor.getInt(1))?.let(::add)
+                }
+            }
+        }
+        return conversationPreview(messages.asSequence()).replaceLoneSurrogates()
+    }
+
+    private fun decodeMessages(json: String): List<UIMessage>? =
+        runCatching { JsonInstant.decodeFromString<List<UIMessage>>(json) }.getOrNull()
+            // 旧版本写入的落单代理字符可能吞掉了引号或反斜杠，还原后再试一次
+            ?: runCatching { JsonInstant.decodeFromString<List<UIMessage>>(json.splitSqliteMergedSurrogates()) }
+                .getOrNull()
 }
