@@ -33,7 +33,9 @@ OURS_OWNED_PREFIXES = (
     "app/src/main/java/me/rerere/rikkahub/service/ConversationSession.kt",
     "app/src/main/java/me/rerere/rikkahub/data/db/dao/SyncDAO.kt",
     "app/src/main/java/me/rerere/rikkahub/data/db/entity/Sync",
-    "app/src/main/java/me/rerere/rikkahub/data/db/migrations/Migration_3",
+    # 只列我方真正新增/维护的同步迁移，避免误吞上游新增迁移（如 34->35 的 preview 列）
+    "app/src/main/java/me/rerere/rikkahub/data/db/migrations/Migration_35_36.kt",
+    "app/src/main/java/me/rerere/rikkahub/data/db/migrations/Migration_36_37.kt",
     "app/src/test/java/me/rerere/rikkahub/data/sync/p2p/",
     "app/src/test/java/me/rerere/rikkahub/service/GenerationStabilityTest.kt",
     "app/src/test/java/me/rerere/rikkahub/web/routes/SyncPushResultTest.kt",
@@ -51,6 +53,32 @@ def run(args: list[str]) -> str:
 
 def is_ours_owned(path: str) -> bool:
     return path.startswith(OURS_OWNED_PREFIXES)
+
+
+def is_upstream_owned_migration(path: str) -> bool:
+    """这些迁移由上游维护，冲突时采用上游版本。
+
+    典型场景：上游 3.4.0 在 Migration_34_35 增加 preview 列，
+    而我方旧版本把 34->35 用于同步表。若整文件保留我方，
+    上游实体字段与数据库结构会不一致，运行时报 Room 校验失败。
+    """
+    return path.endswith(("Migration_34_35.kt",))
+
+
+def resolve_app_database_version(ours: str, theirs: str) -> int | None:
+    """AppDatabase 版本号取双方最大值，避免上游合并把版本降级。"""
+    def extract(text: str) -> int | None:
+        m = re.search(r"\bversion\s*=\s*(\d+)", text)
+        return int(m.group(1)) if m else None
+
+    a, b = extract(ours), extract(theirs)
+    if a is None and b is None:
+        return None
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return max(a, b)
 
 
 def stage_content(path: str, stage: int) -> str | None:
@@ -189,17 +217,41 @@ def main() -> int:
     for path in unmerged:
         ours = stage_content(path, 2)
         theirs = stage_content(path, 3)
+        wt_file = Path(path)
+        worktree_text = wt_file.read_text(encoding="utf-8") if wt_file.exists() else ""
+
+        # 上游维护的迁移文件：必须采用上游版本，否则会丢上游新增列（如 preview）
+        if is_upstream_owned_migration(path):
+            content = theirs if theirs is not None else (ours or "")
+            wt_file.write_text(content, encoding="utf-8")
+            print(f"[upstream-owned migration] {path}")
+            run(["git", "add", "--", path])
+            continue
+
+        # AppDatabase：保留我方实体/DAO，同时版本号取双方最大值，避免把版本降级
+        if path.endswith("/AppDatabase.kt"):
+            version = resolve_app_database_version(ours or worktree_text, theirs or "")
+            if version is not None:
+                merged = re.sub(
+                    r"(\bversion\s*=\s*)\d+",
+                    lambda m: m.group(1) + str(version),
+                    worktree_text,
+                    count=1,
+                )
+                wt_file.write_text(merged, encoding="utf-8")
+                print(f"[app-database version={version}] {path}")
+                run(["git", "add", "--", path])
+                continue
 
         # modify/delete 或 add/add 无冲突标记的情况
         if is_ours_owned(path):
             content = ours if ours is not None else (theirs or "")
-            Path(path).write_text(content, encoding="utf-8")
+            wt_file.write_text(content, encoding="utf-8")
             print(f"[ours-owned] {path}")
+            run(["git", "add", "--", path])
             continue
 
         # 冲突标记存在于工作树文件中（index stage 存的是干净的 ours/theirs blob）
-        wt_file = Path(path)
-        worktree_text = wt_file.read_text(encoding="utf-8") if wt_file.exists() else ""
         has_markers = "<<<<<<<" in worktree_text and "=======" in worktree_text
 
         if not has_markers:

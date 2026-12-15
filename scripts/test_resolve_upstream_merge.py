@@ -6,6 +6,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from resolve_upstream_merge import (  # noqa: E402
     is_ours_owned,
+    is_upstream_owned_migration,
+    resolve_app_database_version,
     resolve_code_block,
     resolve_generic,
     resolve_strings,
@@ -137,6 +139,27 @@ def test_add_delete_conflict():
     print("  [PASS] 新增/删除冲突：保留我方内容")
 
 
+def test_upstream_migration_recognized():
+    """上游维护的 34->35 迁移不能被我方同步改造吞掉。"""
+    assert is_upstream_owned_migration(
+        "app/src/main/java/me/rerere/rikkahub/data/db/migrations/Migration_34_35.kt"
+    )
+    assert not is_upstream_owned_migration(
+        "app/src/main/java/me/rerere/rikkahub/data/db/migrations/Migration_35_36.kt"
+    )
+    print("  [PASS] 上游迁移识别：34->35 采用上游，35->36 保留我方")
+
+
+def test_app_database_version_max():
+    """AppDatabase 版本冲突时取最大值，避免上游旧版本把定制版本降级。"""
+    ours = "    version = 37,\n"
+    theirs = "    version = 35,\n"
+    assert resolve_app_database_version(ours, theirs) == 37
+    assert resolve_app_database_version(theirs, ours) == 37
+    assert resolve_app_database_version(ours, "    version = 40,\n") == 40
+    print("  [PASS] AppDatabase 版本号取双方最大值")
+
+
 if __name__ == "__main__":
     print("=== 冲突裁决器模拟测试 ===")
     test_same_line_both_modified()
@@ -147,4 +170,6 @@ if __name__ == "__main__":
     test_strings_union()
     test_ours_owned_paths()
     test_add_delete_conflict()
+    test_upstream_migration_recognized()
+    test_app_database_version_max()
     print("=== 全部通过 ===")
