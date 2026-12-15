@@ -207,13 +207,14 @@ jobs:
             git --no-pager log --pretty=format:'- %h %s' "$PREV_HEAD..upstream/master" | head -15
           } > /tmp/update_changelog.txt
           python3 - "$VERSION" "$SHA" "$REPO" <<'PY'
-          import json, sys, pathlib
+          import json, sys, pathlib, datetime
           version, sha, repo = sys.argv[1], sys.argv[2], sys.argv[3]
           base = f"https://github.com/{repo}/releases/latest/download"
           changelog = pathlib.Path('/tmp/update_changelog.txt').read_text(encoding='utf-8')
+          published_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           data = {
             "version": version,
-            "publishedAt": "",
+            "publishedAt": published_at,
             "changelog": changelog,
             "downloads": [
               {"name": f"rikkahub-{version}-{sha}-arm64-v8a.apk", "url": f"{base}/rikkahub-{version}-{sha}-arm64-v8a.apk", "size": ""},

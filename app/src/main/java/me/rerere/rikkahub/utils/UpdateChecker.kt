@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import me.rerere.common.http.await
@@ -28,8 +29,14 @@ import okhttp3.Request
 
 // 更新清单托管在本仓库的 p2p-sync 分支，由 auto-release 工作流在每次正式包发布后刷新。
 // 版本号跟随上游，下载链接指向本仓库 Releases，确保双端同步定制版不会误报上游官方更新。
-private const val API_URL =
-    "https://raw.githubusercontent.com/mohuanmo/rikkahub/p2p-sync/update.json"
+// 国内设备通常无法直连 raw.githubusercontent.com，因此按国内可达性排序配置多个源，
+// 依次尝试、任一成功即返回；每源独立超时，避免单个不可达源拖死整次检查。
+private val UPDATE_URLS = listOf(
+    "https://cdn.jsdelivr.net/gh/mohuanmo/rikkahub@p2p-sync/update.json",
+    "https://fastly.jsdelivr.net/gh/mohuanmo/rikkahub@p2p-sync/update.json",
+    "https://raw.githubusercontent.com/mohuanmo/rikkahub/p2p-sync/update.json",
+)
+private const val UPDATE_FETCH_TIMEOUT_MS = 10_000L
 
 class UpdateChecker(
     private val client: OkHttpClient,
@@ -59,32 +66,43 @@ class UpdateChecker(
 
     private fun checkUpdate(): Flow<UiState<UpdateInfo>> = flow {
         emit(UiState.Loading)
-        emit(
-            UiState.Success(
-                data = try {
-                    val response = client.newCall(
+        emit(UiState.Success(data = fetchUpdateInfo()))
+    }.catch {
+        emit(UiState.Error(it))
+    }.flowOn(Dispatchers.IO)
+
+    /**
+     * 依次尝试多个更新源，任意一个成功即返回；全部失败才对外报错。
+     * 每个源都有独立超时，避免某个不可达的 CDN 拖死整次检查。
+     */
+    private suspend fun fetchUpdateInfo(): UpdateInfo {
+        var lastFailure: Throwable? = null
+        for (url in UPDATE_URLS) {
+            val info = withTimeoutOrNull(UPDATE_FETCH_TIMEOUT_MS) {
+                runCatching {
+                    client.newCall(
                         Request.Builder()
-                            .url(API_URL)
+                            .url(url)
                             .get()
                             .addHeader(
                                 "User-Agent",
                                 "RikkaHub ${BuildConfig.VERSION_NAME} #${BuildConfig.VERSION_CODE}"
                             )
                             .build()
-                    ).await()
-                    if (response.isSuccessful) {
-                        json.decodeFromString<UpdateInfo>(response.body.string())
-                    } else {
-                        throw Exception("Failed to fetch update info")
+                    ).await().use { response ->
+                        if (response.isSuccessful) {
+                            json.decodeFromString<UpdateInfo>(response.body.string())
+                        } else {
+                            null
+                        }
                     }
-                } catch (e: Exception) {
-                    throw Exception("Failed to fetch update info", e)
-                }
-            )
-        )
-    }.catch {
-        emit(UiState.Error(it))
-    }.flowOn(Dispatchers.IO)
+                }.getOrNull()
+            }
+            if (info != null) return info
+            lastFailure = IllegalStateException("update source unavailable: $url")
+        }
+        throw Exception("Failed to fetch update info", lastFailure)
+    }
 
     fun downloadUpdate(context: Context, download: UpdateDownload) {
         runCatching {

@@ -145,11 +145,23 @@ fun UpdateCard(state: UiState<UpdateInfo>) {
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
-                    Text(
-                        text = Instant.parse(info.publishedAt).toJavaInstant().toLocalDateTime(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    // publishedAt 可能为空或格式异常，解析失败时跳过时间显示，避免整张详情弹层崩溃。
+                    val publishedText = remember(info.publishedAt) {
+                        if (info.publishedAt.isBlank()) {
+                            null
+                        } else {
+                            runCatching {
+                                Instant.parse(info.publishedAt).toJavaInstant().toLocalDateTime()
+                            }.getOrNull()
+                        }
+                    }
+                    if (publishedText != null) {
+                        Text(
+                            text = publishedText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     MarkdownBlock(
                         content = info.changelog,
                         modifier = Modifier
