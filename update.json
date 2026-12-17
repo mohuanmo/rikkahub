@@ -1,21 +1,21 @@
 {
   "version": "3.4.0",
-  "publishedAt": "2026-12-15T14:22:53Z",
-  "changelog": "修复应用内更新检查失败（Failed to fetch update info）：\n\n- 更新清单改为 jsDelivr/fastly/raw 三源依次回退，解决国内无法直连 raw.githubusercontent.com 的问题\n- 修复更新详情弹层因 publishedAt 为空导致的崩溃\n- 版本仍为 3.4.0，仅更新器修复；覆盖安装即可，无需卸载\n- 历史发布均保留，本版本为新增 Release（tag: p2p-3.4.0-d0c6efa）",
+  "publishedAt": "2026-12-17T09:26:59Z",
+  "changelog": "P2P 双端同步增强（93a7c77，基于上游 3.4.0）：\n\n- 主动刷新：对话页顶栏刷新按钮，双端指纹退避比对 + 二分定位差异 + 增量补发 + 二次确认\n- 发现机制：mDNS + UDP 定向广播 + Android NSD 三路并行，对端地址缓存兜底\n- 并行同步：差异项最多 3 路并发 + 5 分钟看门狗\n- 语义指纹规范化：消除「内容相同却提示差异」的误判\n- 进度增强：设置页阶段/并行数，对话页「同步消息 N%」\n- 修复主动刷新比对方向 bug\n\n注：本包版本号跟随上游仍为 3.4.0。当前设备若已是 3.4.0，应用内不会自动提示更新；等上游发布更高版本后，自动合并工作流会产出新版本包并触发在线更新。如需立即体验本次改动，可从发布页手动下载安装。",
   "downloads": [
     {
-      "name": "rikkahub-3.4.0-d0c6efa-arm64-v8a.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-d0c6efa-arm64-v8a.apk",
+      "name": "rikkahub-3.4.0-93a7c77-arm64-v8a.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-93a7c77-arm64-v8a.apk",
       "size": ""
     },
     {
-      "name": "rikkahub-3.4.0-d0c6efa-x86_64.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-d0c6efa-x86_64.apk",
+      "name": "rikkahub-3.4.0-93a7c77-x86_64.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-93a7c77-x86_64.apk",
       "size": ""
     },
     {
-      "name": "rikkahub-3.4.0-d0c6efa-universal.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-d0c6efa-universal.apk",
+      "name": "rikkahub-3.4.0-93a7c77-universal.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-93a7c77-universal.apk",
       "size": ""
     }
   ]
