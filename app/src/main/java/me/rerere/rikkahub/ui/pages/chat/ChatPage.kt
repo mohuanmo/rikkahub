@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.AlertDialog
@@ -18,8 +19,10 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenuGroup
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.DropdownMenuPopup
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
@@ -46,6 +49,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -66,6 +70,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkahub.data.sync.p2p.SyncStatus
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.Delete01
@@ -73,6 +78,7 @@ import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Menu03
 import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.hugeicons.stroke.MoreVertical
+import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.Share04
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.ChatScrollMode
@@ -309,6 +315,11 @@ private fun ChatPageContent(
     val workspaceRepository: WorkspaceRepository = koinInject()
     val sessionActivity by vm.sessionActivity.collectAsStateWithLifecycle()
 
+    // 单对话主动刷新进度：顶栏按钮 + 一行简洁进度条
+    val syncRefresh by vm.syncStatus.state.collectAsStateWithLifecycle()
+    val refreshState = syncRefresh.conversationRefresh
+    val refreshForThisChat = refreshState.conversationId == conversation.id.toString()
+
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val selectionState = rememberChatSelectionState()
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -386,7 +397,9 @@ private fun ChatPageContent(
                     },
                     onUpdateTitle = {
                         vm.updateTitle(it)
-                    }
+                    },
+                    syncRefreshing = refreshForThisChat && refreshState.active,
+                    onSyncRefresh = { vm.refreshSync() },
                 )
             },
             bottomBar = {
@@ -459,6 +472,7 @@ private fun ChatPageContent(
             },
             containerColor = Color.Transparent,
         ) { innerPadding ->
+            Box(modifier = Modifier.fillMaxSize()) {
             ChatList(
                 innerPadding = innerPadding,
                 conversation = conversation,
@@ -529,6 +543,17 @@ private fun ChatPageContent(
                     vm.updateConversationSystemPrompt(newPrompt)
                 },
             )
+
+            // 主动刷新进度浮层：一行简短文案 + 细进度条，状态结束自动消失
+            if (refreshForThisChat && refreshState.active) {
+                SyncRefreshBar(
+                    percent = refreshState.percent,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 8.dp, start = 16.dp, end = 16.dp),
+                )
+            }
+            }
         }
 
         RikkaConfirmDialog(
@@ -636,6 +661,33 @@ private fun ChatFilesPickerSheet(
     }
 }
 
+/**
+ * 单对话主动刷新的进度条：遵循 Material 3 规范——一行简短文案 + 确定性线性进度条，
+ * 文案只写「同步消息 N%」，不堆砌阶段细节（参考主流同步进度写法）。
+ */
+@Composable
+private fun SyncRefreshBar(percent: Int, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shadowElevation = 2.dp,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+            Text(
+                text = stringResource(R.string.chat_page_sync_refreshing, percent),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.height(4.dp))
+            LinearProgressIndicator(
+                progress = { (percent.coerceIn(0, 100) / 100f) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
 @Composable
 private fun TopBar(
     settings: Settings,
@@ -651,7 +703,9 @@ private fun TopBar(
     onShowOverview: () -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit,
-    onUpdateTitle: (String) -> Unit
+    onUpdateTitle: (String) -> Unit,
+    syncRefreshing: Boolean,
+    onSyncRefresh: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
@@ -731,6 +785,17 @@ private fun TopBar(
                 showBackground = showCapsuleBackground,
                 modifier = Modifier.padding(start = 4.dp, end = 8.dp),
             ) {
+                // 主动刷新：放在胶囊最左侧、紧挨新建对话。刷新中显示 M3 圆形进度（复用连接中视觉）
+                IconButton(onClick = onSyncRefresh) {
+                    if (syncRefreshing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Icon(HugeIcons.Refresh01, stringResource(R.string.chat_page_sync_refresh))
+                    }
+                }
                 IconButton(
                     onClick = {
                         onNewChat()

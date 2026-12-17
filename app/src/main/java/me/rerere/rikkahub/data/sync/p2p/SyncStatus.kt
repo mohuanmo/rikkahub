@@ -40,6 +40,12 @@ class SyncStatus {
         val detail: String = "",
         /** 整轮同步的累计百分比（0-100），UI 直接显示它，不再显示三段计数。 */
         val percent: Int = 0,
+        /** 细阶段标签（摘要/比对/拉取/推送/校验/退避定位…），用于更细的进度呈现 */
+        val stage: String = "",
+        /** 当前正在处理的对话标题（并发时显示进度最快的那个） */
+        val currentItem: String = "",
+        /** 当前并发 worker 数，便于 UI 显示"多路并行" */
+        val activeWorkers: Int = 0,
     )
 
     data class ConversationDiff(
@@ -57,6 +63,18 @@ class SyncStatus {
         val title: String,
         val deletedAt: Long,
         val fromDevice: String,
+    )
+
+    /**
+     * 单对话「主动刷新」进度：用户在对话页点刷新时驱动顶栏进度。
+     * 阶段用简短文案，UI 只显示一行「同步消息 45%」。
+     */
+    data class ConversationRefresh(
+        val conversationId: String = "",
+        val active: Boolean = false,
+        val percent: Int = 0,
+        val stage: String = "",
+        val success: Boolean = false,
     )
 
     data class Stats(
@@ -82,6 +100,7 @@ class SyncStatus {
         val heartbeatStatus: String = "idle",
         val syncing: Boolean = false,
         val progress: SyncProgress = SyncProgress(),
+        val conversationRefresh: ConversationRefresh = ConversationRefresh(),
         val diffs: List<ConversationDiff> = emptyList(),
         val pendingDeletes: List<DeletedNotice> = emptyList(),
         val stats: Stats = Stats(),

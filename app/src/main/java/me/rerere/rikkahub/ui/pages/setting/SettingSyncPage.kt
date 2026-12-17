@@ -469,10 +469,24 @@ fun SettingSyncPage() {
                             }
                             val percent = p.percent.coerceIn(0, 100)
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                // 第一行：百分比 · 阶段 · 细阶段标签（简洁）
                                 Text(
                                     "${stringResource(R.string.setting_page_sync_progress_percent, percent)} · " +
-                                        "$phaseText · ${p.detail}"
+                                        phaseText + if (p.stage.isNotBlank()) " · ${p.stage}" else ""
                                 )
+                                // 第二行：当前处理项 / 并发路数（详细，设置页是详情页）
+                                val extra = buildList {
+                                    if (p.currentItem.isNotBlank()) add(p.currentItem)
+                                    if (p.activeWorkers > 1) add("${p.activeWorkers} 路并行")
+                                    if (p.detail.isNotBlank() && p.detail != p.currentItem) add(p.detail)
+                                }.joinToString(" · ")
+                                if (extra.isNotBlank()) {
+                                    Text(
+                                        extra,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                                 LinearProgressIndicator(
                                     progress = { percent / 100f },
                                     modifier = Modifier.fillMaxWidth(),

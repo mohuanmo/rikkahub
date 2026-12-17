@@ -2048,6 +2048,8 @@
   <string name="chat_page_select_messages_to_export">Select messages to export</string>
   <string name="chat_page_open_conversation_list">Conversation list</string>
   <string name="chat_page_new_conversation">New conversation</string>
+  <string name="chat_page_sync_refresh">Sync conversation with peer</string>
+  <string name="chat_page_sync_refreshing">Syncing messages %1$d%%</string>
   <string name="clear">Clear</string>
   <string name="download">Download</string>
   <string name="refresh">Refresh</string>

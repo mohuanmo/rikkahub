@@ -128,6 +128,8 @@ class SyncController(
 
         // 2) mDNS 发现：广播真实端口与稳定 deviceId
         discovery.onPeerChanged = { p ->
+            // 三路发现（mDNS/UDP/NSD）任一拿到对端即记入缓存，作为组播失效时的直连兜底
+            pairingStore.rememberPeerEndpoint(p.deviceId, p.address, p.port)
             // 同一设备杀进程重启会换随机端口：deviceId 不变但 address/port 变了。
             // 这种情况必须当作"重新连接"处理，否则 SSE/对账会一直打旧地址超时，
             // 只能等心跳/定时对账慢补。updatePeer 已做幂等，只有真变化才走到这里。

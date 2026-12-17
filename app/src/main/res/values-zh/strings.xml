@@ -2050,6 +2050,8 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="chat_page_select_messages_to_export">选择要导出的消息</string>
   <string name="chat_page_open_conversation_list">对话列表</string>
   <string name="chat_page_new_conversation">新建对话</string>
+  <string name="chat_page_sync_refresh">与对端同步本对话</string>
+  <string name="chat_page_sync_refreshing">同步消息 %1$d%%</string>
   <string name="clear">清除</string>
   <string name="download">下载</string>
   <string name="refresh">刷新</string>

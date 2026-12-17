@@ -67,11 +67,14 @@ class SyncDiscovery(
     private var jmdns: JmDNS? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var listener: ServiceListener? = null
+    /** 内部作用域：仅服务于发现刷新循环，生命周期与 start/stop 一致，不对外注入 */
+    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** 第二/第三发现通路：UDP 定向广播 + Android NSD，结果都汇聚到同一个 peers 池 */
+    private val udpDiscovery = UdpBroadcastDiscovery(context, refreshScope)
+    private val nsdDiscovery = NsdDiscovery(context)
     /** 本机稳定 deviceId：用于把自己从发现结果里排除，避免自设备被当成对端 */
     @Volatile
     private var selfId: String = ""
-    /** 内部作用域：仅服务于发现刷新循环，生命周期与 start/stop 一致，不对外注入 */
-    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var refreshJob: Job? = null
     private var enumerateJob: Job? = null
     /** 每个 peer 连续重解析失败次数，用于剔除换了端口/已下线的陈旧记录 */
@@ -156,10 +159,19 @@ class SyncDiscovery(
             listener = svcListener
             mdns.addServiceListener(SERVICE_TYPE, svcListener)
 
+            // 第二/第三发现通路：UDP 定向广播 + Android NSD，结果汇聚到同一个 peers 池。
+            // JmDNS 组播在 AP 隔离/ROM 后台限制下会失效，这两路是可靠兜底。
+            udpDiscovery.selfId = deviceId
+            udpDiscovery.onPeerFound = { n, id, addr, p -> acceptExternalPeer(n, id, addr, p) }
+            udpDiscovery.start(deviceName, port)
+            nsdDiscovery.selfId = deviceId
+            nsdDiscovery.onPeerFound = { n, id, addr, p -> acceptExternalPeer(n, id, addr, p) }
+            nsdDiscovery.start()
+
             started = true
             refreshJob = refreshScope.launch { refreshLoop() }
             enumerateJob = refreshScope.launch { enumerateLoop() }
-            Log.i(TAG, "start: registered $deviceName:$port id=$deviceId on $SERVICE_TYPE")
+            Log.i(TAG, "start: registered $deviceName:$port id=$deviceId on $SERVICE_TYPE (mdns+udp+nsd)")
             true
         } catch (e: Exception) {
             Log.e(TAG, "start failed", e)
@@ -227,24 +239,68 @@ class SyncDiscovery(
         // 自设备 / 空 id / 无地址 一律不入池：
         // 自设备会造成"发现设备但对端不可达"，空 id 是 serviceAdded 未解析完的中间态。
         if (!shouldAcceptDiscoveredPeer(deviceId, addr != null, selfId)) return
-        val peer = PeerInfo(
+        putPeer(
             name = info.name,
             deviceId = deviceId,
             address = addr!!,
             port = info.port,
+            source = "mdns",
         )
+    }
+
+    /**
+     * 三路发现（mDNS / UDP 广播 / NSD）共用的唯一入池口。
+     * 统一做自设备过滤、幂等去重、回调 onPeerChanged，保证下游心跳/对账/SSE
+     * 只认这一个 peers 池，发现通路对它们完全透明。
+     */
+    internal fun acceptExternalPeer(name: String, deviceId: String, address: String, port: Int) {
+        if (!shouldAcceptDiscoveredPeer(deviceId, address.isNotBlank(), selfId)) return
+        putPeer(name, deviceId, address, port, source = "external")
+    }
+
+    /**
+     * 按稳定 deviceId 解析对端地址；三路发现都拿不到时，用上次成功连接过的缓存地址兜底。
+     *
+     * 这是"对端明明在线却显示不可达"的最后一道保险：AP 隔离/组播被丢时，
+     * 发现池可能为空，但对端 HTTP 服务仍在旧地址上——缓存地址让心跳与对账仍可直达。
+     * 缓存 IP 会随 WiFi 变化失效，但连不上时的代价只是一次超时，远好过直接判定离线。
+     *
+     * @param cachedAddress 配对记录里的 lastAddress，由调用方（持有 pairingStore）传入，
+     *                      避免 discovery 反向依赖 pairingStore 形成 DI 环。
+     */
+    internal fun resolvePeer(
+        peerId: String,
+        cachedAddress: String = "",
+        cachedPort: Int = 0,
+        cachedName: String = "",
+    ): PeerInfo? {
+        _peers[peerId]?.let { return it }
+        if (cachedAddress.isNotBlank() && cachedPort > 0) {
+            return PeerInfo(
+                name = cachedName.ifBlank { peerId.take(8) },
+                deviceId = peerId,
+                address = cachedAddress,
+                port = cachedPort,
+                lastSeen = 0L, // 标记为缓存来源，UI 可据此区分
+            )
+        }
+        return null
+    }
+
+    private fun putPeer(name: String, deviceId: String, address: String, port: Int, source: String) {
+        val peer = PeerInfo(name, deviceId, address, port)
         // key 用稳定 deviceId 而非可能被改的服务名：两台设备同名也不会互相覆盖
         val prev = _peers[deviceId]
-        // 幂等：地址/端口/名字都没变就不回调，避免周期性重解析反复触发 UI 刷新与对账
+        // 幂等：地址/端口/名字都没变就不回调，避免周期性发现反复触发 UI 刷新与对账
         if (prev != null && prev.address == peer.address && prev.port == peer.port && prev.name == peer.name) {
             return
         }
         _peers[deviceId] = peer
         onPeerChanged?.invoke(peer)
         if (prev != null) {
-            Log.i(TAG, "peer updated: ${peer.name}@${peer.address}:${peer.port} (was ${prev.address}:${prev.port})")
+            Log.i(TAG, "peer updated ($source): ${peer.name}@${peer.address}:${peer.port} (was ${prev.address}:${prev.port})")
         } else {
-            Log.i(TAG, "peer found: ${peer.name}@${peer.address}:${peer.port} id=${peer.deviceId}")
+            Log.i(TAG, "peer found ($source): ${peer.name}@${peer.address}:${peer.port} id=${peer.deviceId}")
         }
     }
 
@@ -254,6 +310,8 @@ class SyncDiscovery(
         enumerateJob?.cancel()
         enumerateJob = null
         peerMisses.clear()
+        udpDiscovery.stop()
+        nsdDiscovery.stop()
         runCatching {
             listener?.let { jmdns?.removeServiceListener(SERVICE_TYPE, it) }
             jmdns?.unregisterAllServices()

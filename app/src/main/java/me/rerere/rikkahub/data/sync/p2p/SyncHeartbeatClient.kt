@@ -32,8 +32,13 @@ class SyncHeartbeatClient(
 
     suspend fun ping(): Boolean = withContext(Dispatchers.IO) {
         val pairing = pairingStore.paired() ?: return@withContext false
-        val peer = discovery.peers.values.firstOrNull { it.deviceId == pairing.peerId }
-            ?: return@withContext false
+        // 三路发现拿不到时用上次成功连接的缓存地址直连（AP 隔离/组播丢失兜底）
+        val peer = discovery.resolvePeer(
+            peerId = pairing.peerId,
+            cachedAddress = pairing.lastAddress,
+            cachedPort = pairing.lastPort,
+            cachedName = pairing.peerName,
+        ) ?: return@withContext false
         try {
             var stamp: SyncAuth.Stamp? = null
             val response = http.get("http://${peer.address}:${peer.port}/sync/heartbeat") {
@@ -46,6 +51,8 @@ class SyncHeartbeatClient(
                 s,
                 pairingStore,
             )
+            // 心跳成功说明地址可用，记入缓存供发现失效时兜底
+            pairingStore.rememberPeerEndpoint(pairing.peerId, peer.address, peer.port)
             true
         } catch (_: Exception) {
             false

@@ -115,6 +115,35 @@ data class NodeSummariesResponse(val summaries: List<NodeSummaryDto>)
 @Serializable
 data class MessageSummariesResponse(val summaries: List<MessageSummaryDto>)
 
+/**
+ * 单对话「主动刷新」的退避比对载荷：一端把当前对话的消息指纹序列交给另一端，
+ * 两端各自排除尾部活动区后，用二分定位第一处分歧，只补发差异消息。
+ */
+@Serializable
+data class ConversationProbe(
+    val conversationId: String,
+    val messages: List<ProbeMessage>,
+)
+
+@Serializable
+data class ProbeMessage(
+    val id: String,
+    val fingerprint: String,
+    val createdAt: Long,
+    val role: String,
+    val nodeId: String,
+    /** 助手消息是否已生成完成；false 表示正在流式生成，属尾部活动区 */
+    val finished: Boolean = true,
+)
+
+@Serializable
+data class ProbeResult(
+    val ok: Boolean = true,
+    val pullIds: List<String> = emptyList(),
+    val pushIds: List<String> = emptyList(),
+    val commonPrefix: Int = 0,
+)
+
 /** 只传一个段落，避免整份对话在链路里复制多份 */
 @Serializable
 data class NodePayloadDto(val meta: ConversationMetaDto, val node: NodeDto)
@@ -288,6 +317,54 @@ class SyncMergeService(
         )
     }.onFailure { Log.w(TAG, "messageSummaries failed for $id/$nodeId", it) }
         .getOrDefault(MessageSummariesResponse(emptyList()))
+
+    /**
+     * 生成单对话的稳定消息指纹序列（主动刷新用）。
+     * 按 createdAt 正序、排除尾部活动区（正在生成的助手回复 + 最后一条用户消息），
+     * 避免流式过程中的临时内容导致两端永远对不上。
+     */
+    suspend fun conversationProbe(id: String): ConversationProbe = runCatching {
+        val conv = conversationRepo.getConversationById(Uuid.parse(id))
+        val all = conv?.messageNodes.orEmpty().flatMap { node ->
+            node.messages.map { msg ->
+                ProbeMessage(
+                    id = msg.id.toString(),
+                    fingerprint = ConversationMergeEngine.fingerprint(msg),
+                    createdAt = msg.createdAt.toEpochMilli(),
+                    role = msg.role.name,
+                    nodeId = node.id.toString(),
+                    finished = msg.finishedAt != null,
+                )
+            }
+        }.sortedBy { it.createdAt }
+        val stable = ConversationDivergence.stableTail(
+            messages = all,
+            isUnfinishedAssistant = {
+                it.role.equals("ASSISTANT", ignoreCase = true) && !it.finished
+            },
+            isUser = { it.role.equals("USER", ignoreCase = true) },
+        )
+        ConversationProbe(id, stable)
+    }.onFailure { Log.w(TAG, "conversationProbe failed for $id", it) }
+        .getOrDefault(ConversationProbe(id, emptyList()))
+
+    /**
+     * 接收对端的 probe，与本端 probe 做退避式比对，返回需要拉取/推送的消息 id。
+     * 视角：本端为 SELF。pullIds = 对端有而本端缺/不同；pushIds = 本端有而对端缺/不同。
+     */
+    suspend fun compareProbe(remote: ConversationProbe): ProbeResult = runCatching {
+        val local = conversationProbe(remote.conversationId)
+        val localFp = local.messages.map { MsgFp(it.id, it.fingerprint) }
+        val remoteFp = remote.messages.map { MsgFp(it.id, it.fingerprint) }
+        val d = ConversationDivergence.firstDivergence(localFp, remoteFp)
+        ProbeResult(
+            ok = true,
+            pullIds = d.pullIds,
+            pushIds = d.pushIds,
+            commonPrefix = d.commonPrefix,
+        )
+    }.onFailure { Log.w(TAG, "compareProbe failed", it) }
+        .getOrDefault(ProbeResult(ok = false))
 
     /** 只取会话元数据，用于修复“仅标题/配置不同”的轻量对账 */
     suspend fun metaPayload(id: String): ConversationMetaDto? = runCatching {

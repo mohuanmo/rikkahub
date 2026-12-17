@@ -201,15 +201,17 @@ class SyncClient(
         completed: Int = 0,
         total: Int = 0,
         detail: String = "",
+        stage: String = "",
+        currentItem: String = "",
+        activeWorkers: Int = 0,
     ) {
         status.update { s ->
             val percent = syncProgressPercent(phase, completed, total, s.progress.percent)
-            if (s.progress.phase == phase &&
-                s.progress.completed == completed &&
-                s.progress.total == total &&
-                s.progress.detail == detail &&
-                s.progress.percent == percent
-            ) s else s.copy(progress = SyncStatus.SyncProgress(phase, completed, total, detail, percent))
+            val next = SyncStatus.SyncProgress(
+                phase, completed, total, detail, percent,
+                stage = stage, currentItem = currentItem, activeWorkers = activeWorkers,
+            )
+            if (s.progress == next) s else s.copy(progress = next)
         }
     }
 
@@ -233,10 +235,15 @@ class SyncClient(
             )
         }
 
-    /** 已配对且确实在线的对端；未配对/身份不符一律返回 null */
+    /** 已配对且确实在线的对端；三路发现拿不到时用缓存地址兜底；未配对一律 null */
     private fun trustedPeer(): SyncDiscovery.PeerInfo? {
         val pairing = pairingStore.paired() ?: return null
-        return discovery.peers.values.firstOrNull { it.deviceId == pairing.peerId }
+        return discovery.resolvePeer(
+            peerId = pairing.peerId,
+            cachedAddress = pairing.lastAddress,
+            cachedPort = pairing.lastPort,
+            cachedName = pairing.peerName,
+        )
     }
 
     fun start() {
@@ -276,6 +283,171 @@ class SyncClient(
         }
         runReconcileSerialized()
     }
+
+    /**
+     * 单对话「主动刷新」（用户在对话页点刷新按钮触发）。
+     *
+     * 双端实时对账：请求对端算本对话指纹序列 → 本端也算 → 退避式二分定位第一处分歧 →
+     * 只补发差异消息 → 两端再各算一次确认一致。全程更新 conversationRefresh 进度。
+     * 与全局 reconcile 共用串行门，避免并发重复拉取同一批消息。
+     */
+    fun refreshConversationNow(conversationId: String) {
+        if (!settingsStore.settingsFlow.value.syncEnabled) return
+        if (pairingStore.paired() == null) return
+        scope.launch {
+            if (!reconcileRunning.compareAndSet(false, true)) {
+                reconcileQueued.set(true)
+                return@launch
+            }
+            try {
+                withTimeoutOrNull(RECONCILE_WATCHDOG_MS) {
+                    refreshConversationOnce(conversationId)
+                } ?: run {
+                    refreshProgress(conversationId, 100, "失败", success = false)
+                }
+            } finally {
+                val runAgain = reconcileQueued.getAndSet(false)
+                reconcileRunning.set(false)
+                if (runAgain) runReconcileSerialized()
+            }
+        }
+    }
+
+    /** 主动刷新进度：stage 用简短文案，UI 只显示一行「同步消息 N%」 */
+    private fun refreshProgress(
+        conversationId: String,
+        percent: Int,
+        stage: String,
+        active: Boolean = true,
+        success: Boolean = false,
+    ) {
+        status.update { s ->
+            s.copy(
+                conversationRefresh = SyncStatus.ConversationRefresh(
+                    conversationId = conversationId,
+                    active = active,
+                    percent = percent.coerceIn(0, 100),
+                    stage = stage,
+                    success = success,
+                )
+            )
+        }
+    }
+
+    private suspend fun refreshConversationOnce(conversationId: String) {
+        val peer = trustedPeer()
+        if (peer == null) {
+            refreshProgress(conversationId, 100, "失败", success = false)
+            return
+        }
+        val baseUrl = "http://${peer.address}:${peer.port}/sync/v2"
+        val pairing = pairingStore.paired() ?: run {
+            refreshProgress(conversationId, 100, "失败", success = false)
+            return
+        }
+        // 让对端也记下本端地址，双向缓存兜底
+        pairingStore.rememberPeerEndpoint(pairing.peerId, peer.address, peer.port)
+
+        refreshProgress(conversationId, 5, "比对中")
+        val localProbe = mergeService.conversationProbe(conversationId)
+        // /probe 返回的是「对端自己」的指纹序列；本端同时握有两端序列即可本地比对，
+        // 不能把 remoteProbe 发给对端 /probe/compare——那会让对端拿它自己跟它自己比，
+        // 结果永远 inSync、pull/push 全空，主动刷新形同虚设。
+        val remoteProbe: ConversationProbe = encPost(
+            "$baseUrl/probe", "/sync/v2/probe",
+            localProbe, ConversationProbe.serializer(), ConversationProbe.serializer(),
+        )
+        refreshProgress(conversationId, 20, "比对中")
+
+        // 退避比对在本端完成（视角：本端 SELF）
+        // pullIds = 对端有、本端缺/不同 → 从对端拉取；pushIds = 本端有、对端缺/不同 → 推给对端
+        val divergence = ConversationDivergence.firstDivergence(
+            localProbe.messages.map { MsgFp(it.id, it.fingerprint) },
+            remoteProbe.messages.map { MsgFp(it.id, it.fingerprint) },
+        )
+        refreshProgress(conversationId, 35, "定位差异")
+
+        val pullIds = divergence.pullIds
+        val pushIds = divergence.pushIds
+        val total = pullIds.size + pushIds.size
+        if (total == 0) {
+            // 已经一致，无需传输
+            finishRefresh(conversationId, remoteProbe, baseUrl)
+            return
+        }
+
+        var done = 0
+        // 拉取：对端有的消息，逐条取回并合并落库（退避式：只取差异 id）
+        val remoteById = remoteProbe.messages.associateBy { it.id }
+        for (id in pullIds) {
+            val m = remoteById[id] ?: run { done++; continue }
+            runCatching {
+                val payload = encGet(
+                    "$baseUrl/message?id=${enc(conversationId)}&nodeId=${enc(m.nodeId)}&messageId=${enc(id)}",
+                    "/sync/v2/message", MessagePayloadDto.serializer(),
+                )
+                if (payload != null) {
+                    encPost(
+                        "$baseUrl/merge-message", "/sync/v2/merge-message",
+                        payload, MessagePayloadDto.serializer(), MergeAck.serializer(),
+                    )
+                }
+            }.onFailure { Log.w(TAG, "refresh pull $id failed: ${it.message}") }
+            done++
+            refreshProgress(conversationId, 35 + (done * 50 / total), "同步中")
+        }
+
+        // 推送：本端有而对端缺的消息，逐条推给对端合并
+        for (id in pushIds) {
+            val payload = mergeService.messagePayload(conversationId, nodeIdOf(localProbe = localProbe, remoteProbe = remoteProbe, id = id), id)
+            if (payload != null) {
+                runCatching {
+                    encPost(
+                        "$baseUrl/merge-message", "/sync/v2/merge-message",
+                        payload, MessagePayloadDto.serializer(), MergeAck.serializer(),
+                    )
+                }.onFailure { Log.w(TAG, "refresh push $id failed: ${it.message}") }
+            }
+            done++
+            refreshProgress(conversationId, 35 + (done * 50 / total), "同步中")
+        }
+
+        finishRefresh(conversationId, remoteProbe = localProbeAfterPush(conversationId), baseUrl = baseUrl)
+    }
+
+    /** 补发后二次确认：两端再算一次指纹，一致则完成 */
+    private suspend fun finishRefresh(conversationId: String, remoteProbe: ConversationProbe, baseUrl: String) {
+        refreshProgress(conversationId, 88, "校验中")
+        val confirmLocal = mergeService.conversationProbe(conversationId)
+        val confirmRemote: ConversationProbe = runCatching {
+            val remote: ConversationProbe = encPost(
+                "$baseUrl/probe", "/sync/v2/probe",
+                confirmLocal, ConversationProbe.serializer(), ConversationProbe.serializer(),
+            )
+            remote
+        }.getOrDefault(remoteProbe)
+        val a = confirmLocal.messages.map { MsgFp(it.id, it.fingerprint) }
+        val b = confirmRemote.messages.map { MsgFp(it.id, it.fingerprint) }
+        val consistent = ConversationDivergence.firstDivergence(a, b).inSync
+        refreshProgress(
+            conversationId,
+            100,
+            if (consistent) "已同步" else "完成",
+            active = false,
+            success = consistent,
+        )
+        status.update { s ->
+            s.copy(stats = s.stats.copy(lastSyncAt = System.currentTimeMillis()))
+        }
+    }
+
+    /** 从本地 probe 找某消息所属 nodeId */
+    private fun nodeIdOf(localProbe: ConversationProbe, remoteProbe: ConversationProbe, id: String): String =
+        localProbe.messages.firstOrNull { it.id == id }?.nodeId
+            ?: remoteProbe.messages.firstOrNull { it.id == id }?.nodeId.orEmpty()
+
+    private suspend fun localProbeAfterPush(conversationId: String): ConversationProbe =
+        mergeService.conversationProbe(conversationId)
 
     /**
      * 对端地址/端口变化（同设备杀进程重启换随机端口）时主动重连 SSE。
@@ -571,7 +743,11 @@ class SyncClient(
                         break
                     }
                     val done = pullDone.incrementAndGet()
-                    progress(SyncStatus.SyncPhase.PULL, done, pullTotal, "${d.title} ${i + 1}/$count")
+                    progress(
+                        SyncStatus.SyncPhase.PULL, done, pullTotal, "${d.title} ${i + 1}/$count",
+                        stage = "拉取", currentItem = d.title,
+                        activeWorkers = pullPlans.size.coerceAtMost(MAX_PARALLEL_SYNC_WORKERS),
+                    )
                 }
             }
 
@@ -594,27 +770,33 @@ class SyncClient(
                         break
                     }
                     val done = pushDone.incrementAndGet()
-                    progress(SyncStatus.SyncPhase.PUSH, done, pushTotal, "${d.title} ${i + 1}/$count")
+                    progress(
+                        SyncStatus.SyncPhase.PUSH, done, pushTotal, "${d.title} ${i + 1}/$count",
+                        stage = "推送", currentItem = d.title,
+                        activeWorkers = pushPlans.size.coerceAtMost(MAX_PARALLEL_SYNC_WORKERS),
+                    )
                 }
             }
 
-            // 4.5) 内容不同：逐级下钻，只补真正不同的段落/片段
+            // 4.5) 内容不同：逐级下钻，只补真正不同的段落/片段。
+            // 三类差异之间互不依赖，用受控并发并行处理不同对话；同一对话内部仍按段/消息串行，
+            // 避免并发 merge 同一分支乱序。并发上限用 MAX_PARALLEL_SYNC_WORKERS 保护对端。
             val toDeep = diffs.filter { it.kind == DiffKindDto.CONTENT_DIFF }
-            for (d in toDeep) {
+            toDeep.mapLimited(MAX_PARALLEL_SYNC_WORKERS) { d ->
                 runCatching { reconcileChangedConversation(d, baseUrl) }
                     .onFailure { Log.w(TAG, "deep reconcile failed: ${d.conversationId}", it) }
             }
 
             // 4.6) 仅元数据不同：拉会话元数据做 LWW 裁决，不拉正文
             val toMeta = diffs.filter { it.kind == DiffKindDto.META_DIFF }
-            for (d in toMeta) {
+            toMeta.mapLimited(MAX_PARALLEL_SYNC_WORKERS) { d ->
                 runCatching { reconcileMetaDiff(d, baseUrl) }
                     .onFailure { Log.w(TAG, "meta reconcile failed: ${d.conversationId}", it) }
             }
 
             // 4.7) 仅选中分支不同：只拉选择状态对应的节点，不把正文差异误判成内容差异
             val toSelection = diffs.filter { it.kind == DiffKindDto.SELECTION_DIFF }
-            for (d in toSelection) {
+            toSelection.mapLimited(MAX_PARALLEL_SYNC_WORKERS) { d ->
                 runCatching { reconcileSelectionDiff(d, baseUrl) }
                     .onFailure { Log.w(TAG, "selection reconcile failed: ${d.conversationId}", it) }
             }

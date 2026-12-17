@@ -81,7 +81,13 @@ class ChatVM(
     private val backgroundShellManager: BackgroundShellManager,
     private val draftStore: ChatDraftStore,
     private val appScope: AppScope,
+    val syncClient: me.rerere.rikkahub.data.sync.p2p.SyncClient,
+    val syncStatus: me.rerere.rikkahub.data.sync.p2p.SyncStatus,
 ) : ViewModel() {
+    /** 对话页主动刷新：双端实时算差异 + 退避定位 + 增量补发 + 二次确认 */
+    fun refreshSync() {
+        syncClient.refreshConversationNow(_conversationId.toString())
+    }
     private val _conversationId: Uuid = Uuid.parse(id)
     val conversation: StateFlow<Conversation> = chatService.getConversationFlow(_conversationId)
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部

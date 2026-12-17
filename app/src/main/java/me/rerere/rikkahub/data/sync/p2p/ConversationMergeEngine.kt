@@ -8,6 +8,10 @@ import me.rerere.rikkahub.data.model.MessageNode
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import me.rerere.rikkahub.utils.JsonInstant
 import kotlin.uuid.Uuid
 
@@ -282,24 +286,54 @@ object ConversationMergeEngine {
         ).joinToString("|")
     )
 
-    /** 元数据指纹：标题等字段独立比对，避免标题差异伪装成正文差异 */
+    /**
+     * 元数据指纹：标题等字段独立比对，避免标题差异伪装成正文差异。
+     *
+     * 语义规范化（消除"字段其实一样却反复报元数据不同"）：
+     * - chatSuggestions / config 是带嵌套结构的 JSON，两端序列化出的字段顺序、
+     *   默认值表达可能不同。用 [canonicalJson] 递归按 key 排序后再比对。
+     * - updateAt / titleAt / titleDevice 是各自设备的 LWW 戳，刻意不纳入，
+     *   否则两端各自应用消息写不同毫秒数会让指纹永远不相等。
+     */
     fun metadataFingerprint(conversation: Conversation): String {
         val sb = StringBuilder()
         sb.append("c|").append(conversation.id).append('|')
             .append(conversation.title).append('|')
-            // updateAt 故意不纳入指纹：两端各自应用消息都会写本地毫秒时间戳，
-            // 只要把它算进去，指纹就永远不相等 -> 差异永不清零。
             .append(conversation.createAt.toEpochMilli()).append('|')
             .append(conversation.isPinned).append('|')
             .append(conversation.assistantId).append('|')
             .append(conversation.customSystemPrompt.orEmpty()).append('|')
             .append(conversation.folderId).append('|')
             .append(conversation.workspaceCwd.orEmpty()).append('|')
-            .append(JsonInstant.encodeToString(conversation.chatSuggestions)).append('|')
+            // chatSuggestions 是有序列表：只排序对象 key，不排序数组元素（顺序有语义）
+            .append(canonicalJson(JsonInstant.encodeToString(conversation.chatSuggestions), sortArrays = false)).append('|')
             .append(conversation.modeInjectionIds.sortedBy { it.toString() }.joinToString(",")).append('|')
             .append(conversation.lorebookIds.sortedBy { it.toString() }.joinToString(",")).append('|')
-            .append(JsonInstant.encodeToString(conversation.config))
+            // config 含 Set（enabledSkills/mcpServers）：连同数组元素一起排序，消除集合迭代顺序差异
+            .append(canonicalJson(conversation.config?.let { JsonInstant.encodeToString(it) }.orEmpty(), sortArrays = true))
         return sha256(sb.toString())
+    }
+
+    /**
+     * JSON 语义规范化：解析成 JsonElement 后递归把所有 JsonObject 的 key 排序，
+     * 让「字段顺序不同 / 对象嵌套顺序不同」但内容相同的两份 JSON 得到完全一致的字符串。
+     * 解析失败（空串/非 JSON）原样返回，保证纯函数无副作用。
+     */
+    internal fun canonicalJson(raw: String, sortArrays: Boolean = false): String {
+        if (raw.isBlank()) return ""
+        return runCatching {
+            fun normalize(element: JsonElement): JsonElement = when (element) {
+                is JsonObject -> JsonObject(
+                    element.entries.sortedBy { it.key }.associate { it.key to normalize(it.value) }
+                )
+                is JsonArray -> {
+                    val normalized = element.map { normalize(it) }
+                    JsonArray(if (sortArrays) normalized.sortedBy { it.toString() } else normalized)
+                }
+                else -> element
+            }
+            normalize(JsonInstant.parseToJsonElement(raw)).toString()
+        }.getOrDefault(raw)
     }
 
     /** 正文指纹：只含节点消息集合，不含选中分支位置 */
@@ -336,24 +370,38 @@ object ConversationMergeEngine {
         return sha256(sb.toString())
     }
 
-    /** 段落选择指纹：当前分支 + LWW 版本戳 */
+    /**
+     * 段落选择指纹：只编码「当前选中哪条分支」这一语义，不纳入 selectAt/selectDevice。
+     *
+     * 原因：selectAt 是各设备本地应用选择操作时写下的毫秒时间戳、selectDevice 是设备名，
+     * 两端 LWW 元数据在收敛前必然不同。把它们算进指纹会让同一分支长期被判 SELECTION_DIFF，
+     * 触发无意义的整节点重拉——这正是"明明一样却反复报选择不同"的根因。选择是否真不同，
+     * 语义上只看 selectIndex；戳差异由 merge 的 LWW 裁决负责收敛，不作为差异判据。
+     */
     fun selectionFingerprint(node: MessageNode): String = sha256(
-        "s|${node.id}|${node.selectIndex}|${node.selectAt}|${node.selectDevice}"
+        "s|${node.id}|${node.selectIndex}"
     )
 
     private fun sha256(text: String): String =
         FileSync.sha256(text.toByteArray(Charsets.UTF_8)).take(32)
 
-    /** 片段（消息）指纹：消息身份 + 时间 + 角色 + 正文，供片段级下钻比对 */
+    /**
+     * 片段（消息）指纹：消息身份 + 时间 + 角色 + 正文 + 模型身份，供片段级下钻比对。
+     *
+     * 语义规范化（消除"正文一样却反复报内容不同"）：
+     * - modelSnapshot 是整份模型配置快照，两端 provider 定义顺序、字段默认值表达可能不同，
+     *   把它原始序列化进指纹会造成同一条消息永久 CONTENT_DIFF。改为 [canonicalJson] 规范化。
+     * - modelId 是稳定的 Uuid，保留（模型身份属于消息语义，UI 靠它显示模型名）。
+     * - finishedAt / usage / translation 等是本地生成完成时写的过程数据，一律不纳入：
+     *   流式重建的两端这些字段几乎不可能逐字节相同，纳入即误判。
+     */
     fun fingerprint(message: UIMessage): String {
         val sb = StringBuilder()
         sb.append("m|").append(message.id).append('|')
             .append(message.createdAt.toEpochMilli()).append('|')
             .append(message.role.name).append('|')
-            // modelId / modelSnapshot 决定 UI 是否显示模型名与头像（如 deepseek-flash），
-            // 必须纳入指纹，否则流式重建时写错的模型元数据永远被判定 IN_SYNC、对账不纠正。
             .append(message.modelId?.toString().orEmpty()).append('|')
-            .append(message.modelSnapshot?.let { JsonInstant.encodeToString(it) }.orEmpty()).append('|')
+            .append(canonicalJson(message.modelSnapshot?.let { JsonInstant.encodeToString(it) }.orEmpty())).append('|')
             .append(fingerprintParts(message.parts))
         return FileSync.sha256(sb.toString().toByteArray()).take(32)
     }

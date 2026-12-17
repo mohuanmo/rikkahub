@@ -16,6 +16,8 @@ private const val KEY_PEER_ID = "peer_id"
 private const val KEY_PEER_NAME = "peer_name"
 private const val KEY_SECRET = "secret"
 private const val KEY_PAIRED_AT = "paired_at"
+private const val KEY_PEER_ADDRESS = "peer_address"
+private const val KEY_PEER_PORT = "peer_port"
 private const val KEY_PENDING_CODE = "pending_code"
 private const val KEY_PENDING_SECRET = "pending_secret"
 private const val KEY_PENDING_EXPIRES = "pending_expires"
@@ -45,6 +47,9 @@ class SyncPairingStore(context: Context) {
         val peerName: String,
         val secret: String,
         val pairedAt: Long,
+        /** 上次成功发现/连接到的对端地址与端口，作为组播失效时的直连兜底 */
+        val lastAddress: String = "",
+        val lastPort: Int = 0,
     )
 
     data class UiState(
@@ -79,7 +84,22 @@ class SyncPairingStore(context: Context) {
             peerName = prefs.getString(KEY_PEER_NAME, "") ?: "",
             secret = secret,
             pairedAt = prefs.getLong(KEY_PAIRED_AT, 0L),
+            lastAddress = prefs.getString(KEY_PEER_ADDRESS, "") ?: "",
+            lastPort = prefs.getInt(KEY_PEER_PORT, 0),
         )
+    }
+
+    /**
+     * 记录对端最近一次可用的地址与端口（发现成功或心跳/对账连通用）。
+     * 只更新已配对的对端，避免被未配对设备的广播污染。
+     */
+    @Synchronized
+    fun rememberPeerEndpoint(peerId: String, address: String, port: Int) {
+        if (peerId != paired()?.peerId || address.isBlank() || port <= 0) return
+        prefs.edit()
+            .putString(KEY_PEER_ADDRESS, address)
+            .putInt(KEY_PEER_PORT, port)
+            .apply()
     }
 
     fun isPairedWith(id: String): Boolean {
@@ -169,6 +189,8 @@ class SyncPairingStore(context: Context) {
             .remove(KEY_PEER_NAME)
             .remove(KEY_SECRET)
             .remove(KEY_PAIRED_AT)
+            .remove(KEY_PEER_ADDRESS)
+            .remove(KEY_PEER_PORT)
             .apply()
         clearPending()
         publish()

@@ -2046,6 +2046,8 @@
   <string name="chat_page_select_messages_to_export">選擇要匯出的訊息</string>
   <string name="chat_page_open_conversation_list">對話列表</string>
   <string name="chat_page_new_conversation">新對話</string>
+  <string name="chat_page_sync_refresh">與對端同步本對話</string>
+  <string name="chat_page_sync_refreshing">同步訊息 %1$d%%</string>
   <string name="clear">清除</string>
   <string name="download">下載</string>
   <string name="refresh">重新整理</string>

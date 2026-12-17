@@ -10,6 +10,7 @@ import io.ktor.server.routing.route
 import kotlinx.serialization.Serializable
 import me.rerere.rikkahub.data.sync.p2p.AuxSummaryDto
 import me.rerere.rikkahub.data.sync.p2p.ConfigEnvelopeDto
+import me.rerere.rikkahub.data.sync.p2p.ConversationProbe
 import me.rerere.rikkahub.data.sync.p2p.ConversationChunkDto
 import me.rerere.rikkahub.data.sync.p2p.ConversationDiffDto
 import me.rerere.rikkahub.data.sync.p2p.ConversationMetaDto
@@ -219,6 +220,22 @@ fun Route.syncV2Routes(
         get("/aux/skill-summaries") {
             if (!call.guard()) return@get
             SyncWire.respondAuto(call, auxService.skillSummaries(), SkillSummariesResponse.serializer(), pairing)
+        }
+
+        // 单对话主动刷新：对端返回当前对话的稳定消息指纹序列（退避比对第一步）
+        post("/probe") {
+            if (!call.guard()) return@post
+            val request = SyncWire.receiveAuto<ConversationProbe>(call, ConversationProbe.serializer(), pairing)
+            val probe = mergeService.conversationProbe(request.conversationId)
+            SyncWire.respondAuto(call, probe, ConversationProbe.serializer(), pairing)
+        }
+
+        // 接收对端 probe，本端算出退避差异（pullIds/pushIds）
+        post("/probe/compare") {
+            if (!call.guard()) return@post
+            val request = SyncWire.receiveAuto<ConversationProbe>(call, ConversationProbe.serializer(), pairing)
+            val result = mergeService.compareProbe(request)
+            SyncWire.respondAuto(call, result, me.rerere.rikkahub.data.sync.p2p.ProbeResult.serializer(), pairing)
         }
 
         // 非发起端手动同步时只请求对端发起一轮对账，不自己重复拉全量
