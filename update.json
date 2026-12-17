@@ -1,21 +1,21 @@
 {
   "version": "3.4.0",
-  "publishedAt": "2026-12-17T09:26:59Z",
-  "changelog": "P2P 双端同步增强（93a7c77，基于上游 3.4.0）：\n\n- 主动刷新：对话页顶栏刷新按钮，双端指纹退避比对 + 二分定位差异 + 增量补发 + 二次确认\n- 发现机制：mDNS + UDP 定向广播 + Android NSD 三路并行，对端地址缓存兜底\n- 并行同步：差异项最多 3 路并发 + 5 分钟看门狗\n- 语义指纹规范化：消除「内容相同却提示差异」的误判\n- 进度增强：设置页阶段/并行数，对话页「同步消息 N%」\n- 修复主动刷新比对方向 bug\n\n注：本包版本号跟随上游仍为 3.4.0。当前设备若已是 3.4.0，应用内不会自动提示更新；等上游发布更高版本后，自动合并工作流会产出新版本包并触发在线更新。如需立即体验本次改动，可从发布页手动下载安装。",
+  "publishedAt": "2026-12-17T09:46:33Z",
+  "changelog": "P2P 双端同步增强（6360df7，基于上游 3.4.0）\n\n本版仅更新界面文案，功能与 93a7c77 一致：\n- 同步功能说明改为简洁风格，不再展示 mDNS 等实现细节\n- 端口说明简化为「自动分配，无需手动配置」\n- 中/英/繁中三语同步\n\n注：版本号跟随上游仍为 3.4.0。当前设备若已是 3.4.0，应用内不会自动提示更新；如需体验本次改动，请从发布页手动下载安装（覆盖安装即可，签名一致）。",
   "downloads": [
     {
-      "name": "rikkahub-3.4.0-93a7c77-arm64-v8a.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-93a7c77-arm64-v8a.apk",
+      "name": "rikkahub-3.4.0-6360df7-arm64-v8a.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-6360df7-arm64-v8a.apk",
       "size": ""
     },
     {
-      "name": "rikkahub-3.4.0-93a7c77-x86_64.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-93a7c77-x86_64.apk",
+      "name": "rikkahub-3.4.0-6360df7-x86_64.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-6360df7-x86_64.apk",
       "size": ""
     },
     {
-      "name": "rikkahub-3.4.0-93a7c77-universal.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-93a7c77-universal.apk",
+      "name": "rikkahub-3.4.0-6360df7-universal.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-6360df7-universal.apk",
       "size": ""
     }
   ]
