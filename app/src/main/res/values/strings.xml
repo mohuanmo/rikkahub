@@ -1938,7 +1938,7 @@
   <string name="setting_page_sync_enable">Enable LAN sync</string>
   <string name="setting_page_sync_enable_desc">Mirror streaming replies to the paired device, so it can take over if this one dies</string>
   <string name="setting_page_sync_note">About this feature</string>
-  <string name="setting_page_sync_note_desc">Devices discover each other over mDNS and sync incrementally. Sandbox files are never synced unless you explicitly allow them with a second confirmation. No relay device is used.</string>
+  <string name="setting_page_sync_note_desc">On the same Wi-Fi, both devices find each other and sync directly — no server in between. Sandbox files are synced only after your confirmation.</string>
   <string name="setting_page_sync_identity">Devices &amp; role</string>
   <string name="setting_page_sync_role">Role</string>
   <string name="setting_page_sync_role_desc">Auto negotiates; Primary takes over faster, Secondary waits longer to avoid false double-master</string>
@@ -1950,7 +1950,7 @@
   <string name="setting_page_sync_peer_name">Peer device name</string>
   <string name="setting_page_sync_peer_name_desc">For identification only</string>
   <string name="setting_page_sync_port">Sync port</string>
-  <string name="setting_page_sync_port_desc">Port is assigned automatically at startup and announced to the peer via discovery; no manual config needed</string>
+  <string name="setting_page_sync_port_desc">Assigned automatically at startup — no manual config needed</string>
   <string name="setting_page_sync_sandbox_group">Sandbox &amp; storage</string>
   <string name="setting_page_sync_sandbox">Sync sandbox files</string>
   <string name="setting_page_sync_sandbox_desc">OFF by default. Sandbox / workspace files may contain private data. Turning this on requires a second confirmation.</string>

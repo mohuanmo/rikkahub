@@ -1936,7 +1936,7 @@
   <string name="setting_page_sync_enable">啟用區域網路同步</string>
   <string name="setting_page_sync_enable_desc">把串流回覆鏡像到配對裝置，本機當機時由它接管</string>
   <string name="setting_page_sync_note">功能說明</string>
-  <string name="setting_page_sync_note_desc">裝置透過 mDNS 互相發現並增量同步。除非你二次確認明確允許，否則絕不同步沙箱檔案。不使用任何中繼裝置。</string>
+  <string name="setting_page_sync_note_desc">兩台裝置連上同一 Wi-Fi 就會自動發現並直接同步，資料不經過任何伺服器。沙箱檔案需你二次確認後才會同步。</string>
   <string name="setting_page_sync_identity">裝置與角色</string>
   <string name="setting_page_sync_role">角色</string>
   <string name="setting_page_sync_role_desc">自動協商；主機接管更快，備機等待更久以避免雙主誤判</string>
@@ -1948,7 +1948,7 @@
   <string name="setting_page_sync_peer_name">對端裝置名稱</string>
   <string name="setting_page_sync_peer_name_desc">僅用於識別</string>
   <string name="setting_page_sync_port">同步埠</string>
-  <string name="setting_page_sync_port_desc">啟動時自動隨機分配，並透過發現階段廣播給對端，無需手動設定</string>
+  <string name="setting_page_sync_port_desc">啟動時自動分配，無需手動設定</string>
   <string name="setting_page_sync_sandbox_group">沙箱與儲存</string>
   <string name="setting_page_sync_sandbox">同步沙箱檔案</string>
   <string name="setting_page_sync_sandbox_desc">預設關閉。沙箱 / 工作區檔案可能包含隱私資料，開啟需要二次確認。</string>

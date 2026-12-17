@@ -1940,7 +1940,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_page_sync_enable">启用局域网同步</string>
   <string name="setting_page_sync_enable_desc">把流式回复镜像到配对设备，本机宕机时由它接管</string>
   <string name="setting_page_sync_note">功能说明</string>
-  <string name="setting_page_sync_note_desc">设备通过 mDNS 互相发现并增量同步。除非你二次确认明确允许，否则绝不同步沙箱文件。不使用任何中继设备。</string>
+  <string name="setting_page_sync_note_desc">两台设备连接同一 Wi-Fi 即可自动发现并直接同步，数据不经过任何服务器。沙箱文件需你二次确认后才会同步。</string>
   <string name="setting_page_sync_identity">设备与角色</string>
   <string name="setting_page_sync_role">角色</string>
   <string name="setting_page_sync_role_desc">自动协商；主机接管更快，备机等待更久以避免双主误判</string>
@@ -1952,7 +1952,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_page_sync_peer_name">对端设备名称</string>
   <string name="setting_page_sync_peer_name_desc">仅用于识别</string>
   <string name="setting_page_sync_port">同步端口</string>
-  <string name="setting_page_sync_port_desc">启动时自动随机分配，并通过发现阶段广播给对端，无需手动配置</string>
+  <string name="setting_page_sync_port_desc">启动时自动分配，无需手动配置</string>
   <string name="setting_page_sync_sandbox_group">沙箱与存储</string>
   <string name="setting_page_sync_sandbox">同步沙箱文件</string>
   <string name="setting_page_sync_sandbox_desc">默认关闭。沙箱 / 工作区文件可能包含隐私数据，开启需要二次确认。</string>
