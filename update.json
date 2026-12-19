@@ -1,21 +1,21 @@
 {
   "version": "3.4.0",
-  "publishedAt": "2026-12-17T09:46:33Z",
-  "changelog": "P2P 双端同步增强（6360df7，基于上游 3.4.0）\n\n本版仅更新界面文案，功能与 93a7c77 一致：\n- 同步功能说明改为简洁风格，不再展示 mDNS 等实现细节\n- 端口说明简化为「自动分配，无需手动配置」\n- 中/英/繁中三语同步\n\n注：版本号跟随上游仍为 3.4.0。当前设备若已是 3.4.0，应用内不会自动提示更新；如需体验本次改动，请从发布页手动下载安装（覆盖安装即可，签名一致）。",
+  "publishedAt": "2026-12-19T09:12:11Z",
+  "changelog": "合并上游最新改动（8263ac23）：\n\n- 8263ac23 docs(readme): MIYU's AI 赞助商移到下载章节\n- 73770b62 docs(readme): 新增 MIYU's AI 赞助商\n- f635764d fix(overlay): 修复 RTL 下拖动浮层方向相反并被拖出屏幕\n- dd432520 fix(floating): 用自研悬浮窗替换 FloatingX，修复 Android 10 悬浮窗不显示\n- a257c256 feat(network): 新增强制 HTTP/1.1 选项",
   "downloads": [
     {
-      "name": "rikkahub-3.4.0-6360df7-arm64-v8a.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-6360df7-arm64-v8a.apk",
+      "name": "rikkahub-3.4.0-8263ac23-arm64-v8a.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-8263ac23-arm64-v8a.apk",
       "size": ""
     },
     {
-      "name": "rikkahub-3.4.0-6360df7-x86_64.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-6360df7-x86_64.apk",
+      "name": "rikkahub-3.4.0-8263ac23-x86_64.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-8263ac23-x86_64.apk",
       "size": ""
     },
     {
-      "name": "rikkahub-3.4.0-6360df7-universal.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-6360df7-universal.apk",
+      "name": "rikkahub-3.4.0-8263ac23-universal.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-8263ac23-universal.apk",
       "size": ""
     }
   ]
