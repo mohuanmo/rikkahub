@@ -171,6 +171,7 @@ class SyncMergeService(
     private val conversationRepo: ConversationRepository,
     private val settingsStore: SettingsStore,
     private val status: SyncStatus,
+    private val imageResolver: ToolImageSync.ImageUrlResolver = ToolImageSync.ImageUrlResolver { null },
 ) {
     private fun selfName(): String {
         val cfg = settingsStore.settingsFlow.value.syncConfig
@@ -269,7 +270,7 @@ class SyncMergeService(
             val idx = chunkIndex.coerceIn(0, nodeChunks.lastIndex)
             ConversationChunkDto(
                 meta = meta,
-                nodes = nodeChunks[idx].map { it.toDto() },
+                nodes = nodeChunks[idx].map { it.toDto(imageResolver) },
                 chunkIndex = idx,
                 chunkCount = nodeChunks.size,
             )
@@ -392,7 +393,7 @@ class SyncMergeService(
     suspend fun nodePayload(id: String, nodeId: String): NodePayloadDto? = runCatching {
         val conv = conversationRepo.getConversationById(Uuid.parse(id)) ?: return@runCatching null
         val node = conv.tailFirstNodes().firstOrNull { it.id.toString() == nodeId } ?: return@runCatching null
-        NodePayloadDto(conv.toMeta(selfName()), node.toDto())
+        NodePayloadDto(conv.toMeta(selfName()), node.toDto(imageResolver))
     }.onFailure { Log.w(TAG, "nodePayload failed for $id/$nodeId", it) }.getOrNull()
 
     /** 只取一条消息；用于锚点用户消息与流式片段补全 */
@@ -400,10 +401,13 @@ class SyncMergeService(
         val conv = conversationRepo.getConversationById(Uuid.parse(id)) ?: return@runCatching null
         val node = conv.messageNodes.firstOrNull { it.id.toString() == nodeId } ?: return@runCatching null
         val msg = node.messages.firstOrNull { it.id.toString() == messageId } ?: return@runCatching null
+        // 序列化前把工具/MCP 输出里的本地 file:// / content:// 图片转成 data: URI，
+        // 对端收到后可直接显示；指纹已归一化，不会引发 CONTENT_DIFF 反复拉取。
+        val portableMsg = msg.copy(parts = ToolImageSync.externalizeParts(msg.parts, imageResolver))
         MessagePayloadDto(
             meta = conv.toMeta(selfName()),
             nodeId = nodeId,
-            messageJson = JsonInstant.encodeToString(msg),
+            messageJson = JsonInstant.encodeToString(portableMsg),
             selectIndex = node.selectIndex,
             selectAt = node.selectAt,
             selectDevice = node.selectDevice,
@@ -437,7 +441,9 @@ class SyncMergeService(
         if (idx >= 0) {
             // 对账拉取会带 A 端原始 content:// 图片 url；B 端已存的 data URI 更可移植。
             // 正文/图片取并集择优：正文先到图片后到能补图，data URI 不被 content:// 覆盖。
-            messages[idx] = ConversationMergeEngine.mergeUserMessageParts(messages[idx], msg)
+            val merged = ConversationMergeEngine.mergeUserMessageParts(messages[idx], msg)
+            // 工具/MCP 嵌套图片择优（对端 data URI 不被本端 file:// 覆盖）
+            messages[idx] = ToolImageSync.mergeNestedToolImages(merged, msg)
         } else messages.add(msg)
         val remoteNode = MessageNode(
             id = Uuid.parse(payload.nodeId),
@@ -586,10 +592,12 @@ class SyncMergeService(
         titleDevice = titleDevice,
     )
 
-    private fun MessageNode.toDto() = NodeDto(
+    private fun MessageNode.toDto(resolver: ToolImageSync.ImageUrlResolver) = NodeDto(
         id = id.toString(),
         selectIndex = selectIndex,
-        messagesJson = JsonInstant.encodeToString(messages),
+        messagesJson = JsonInstant.encodeToString(
+            messages.map { it.copy(parts = ToolImageSync.externalizeParts(it.parts, resolver)) }
+        ),
         selectAt = selectAt,
         selectDevice = selectDevice,
     )

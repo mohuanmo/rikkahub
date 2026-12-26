@@ -1,11 +1,7 @@
 package me.rerere.rikkahub.service
 
 import android.app.Application
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.net.Uri
 import android.os.Build
-import android.util.Base64
 import android.util.Log
 import androidx.annotation.StringRes
 import androidx.core.net.toUri
@@ -159,39 +155,14 @@ internal data class DecodedSyncChunk(val modelId: String?, val chunk: StreamChun
 private const val USER_IMAGE_PREFIX = "UIMG:"
 private const val USER_IMAGE_SEP = '\u001e' // 多张图片之间分隔（正文用 \n 分隔）
 
-/** 同步图片压缩上限：最长边 1280、质量 80，避免 Base64 正文膨胀过大、占用资源。 */
-private const val SYNC_IMAGE_MAX_EDGE = 1280
-private const val SYNC_IMAGE_QUALITY = 80
-
 /**
  * A 端把本地图片 uri 读成压缩后的 data URI。GIF/非图片原样跳过压缩，避免破坏动图。
  * 返回 null 表示读取失败（该图片本次不同步，不影响正文）。
+ * 复用 [me.rerere.rikkahub.data.sync.p2p.SyncImageResolver]，与工具/MCP 图片同步
+ * 共用同一套压缩参数，避免两处逻辑漂移。
  */
-private fun Application.localImageToDataUri(uriString: String): String? = runCatching {
-    val uri = uriString.toUri()
-    if (!uriString.startsWith("content") && !uriString.startsWith("file")) return null
-    val mime = contentResolver.getType(uri) ?: "image/jpeg"
-    if (mime == "image/gif") {
-        // GIF 保持原始字节，避免压缩破坏动画
-        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-        return "data:image/gif;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
-    }
-    // 先采样得到尺寸，再按需缩小，控制内存与 wire 体积
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-    val w = bounds.outWidth
-    val h = bounds.outHeight
-    if (w <= 0 || h <= 0) return null
-    var sample = 1
-    while (maxOf(w, h) / sample > SYNC_IMAGE_MAX_EDGE) sample *= 2
-    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-    val bitmap = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-        ?: return null
-    val out = java.io.ByteArrayOutputStream()
-    bitmap.compress(Bitmap.CompressFormat.JPEG, SYNC_IMAGE_QUALITY, out)
-    bitmap.recycle()
-    "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-}.getOrNull()
+private fun Application.localImageToDataUri(uriString: String): String? =
+    me.rerere.rikkahub.data.sync.p2p.SyncImageResolver(this).resolve(uriString)
 
 /**
  * 把用户消息的正文 + 图片列表编码成 EVENT_USER 的 text。

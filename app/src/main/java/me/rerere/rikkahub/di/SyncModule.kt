@@ -52,12 +52,15 @@ val syncModule = module {
 
     single { SyncStatus() }
 
+    single { me.rerere.rikkahub.data.sync.p2p.SyncImageResolver(context = get()) }
+
     single {
         SyncMergeService(
             conversationDAO = get<AppDatabase>().conversationDao(),
             conversationRepo = get<ConversationRepository>(),
             settingsStore = get(),
             status = get(),
+            imageResolver = get<me.rerere.rikkahub.data.sync.p2p.SyncImageResolver>(),
         )
     }
 

@@ -151,8 +151,14 @@ object ConversationMergeEngine {
                     // 正文先到图片后到（反之亦然）都要收敛成同一条完整消息。
                     // 助手消息：只按 url 可移植性择优替换图片，不动正文/工具 part。
                     // 规则与 local/remote 身份无关，两端对同一对消息必得同一结果 ⇒ 收敛。
-                    if (base.role == MessageRole.USER) mergeUserMessageParts(base, other)
-                    else mergeMessageImageUrls(base, other)
+                    val mergedByRole = if (base.role == MessageRole.USER) {
+                        mergeUserMessageParts(base, other)
+                    } else {
+                        mergeMessageImageUrls(base, other)
+                    }
+                    // 工具/MCP 输出里的嵌套图片（Tool.output）同样递归按可移植性择优，
+                    // 让对端 data URI 不被本端 file:// 覆盖，且规则与 local/remote 身份无关 ⇒ 收敛。
+                    ToolImageSync.mergeNestedToolImages(mergedByRole, other)
                 }
                 else -> error("unreachable")
             }
@@ -197,7 +203,7 @@ object ConversationMergeEngine {
      * 图片 url 的可移植性：data URI 任意设备都能显示；http(s) 多数可访问；
      * content:// / file:// 只在原始设备有效，跨设备就是「占位在但透明」。
      */
-    private fun imageUrlPortability(url: String): Int = when {
+    internal fun imageUrlPortability(url: String): Int = when {
         url.startsWith("data:") -> 2
         url.startsWith("http://") || url.startsWith("https://") -> 1
         else -> 0
@@ -407,26 +413,18 @@ object ConversationMergeEngine {
     }
 
     /**
-     * 正文 parts 的指纹表示：图片 part 只按「存在 + 数量」参与，normalize 掉跨设备不可比的
-     * 具体 url 与字节。原因：A 端本地图片是 content:// / file://，B 端经 EVENT_USER 同步后
-     * 是 data:image/...;base64，两端字节因压缩也未必相同；若把原始 url 序列化进指纹，同一条
-     * 带图消息会永远 CONTENT_DIFF（待处理差异清不掉），且对账会把 A 端 B 无法访问的
-     * content:// 消息拉回来覆盖 B 端可用的 data URI。
+     * 正文 parts 的指纹表示：图片 part（含 Tool.output 嵌套图片）只按「存在 + 数量」参与，
+     * normalize 掉跨设备不可比的具体 url 与字节。原因：A 端本地图片是 content:// / file://，
+     * B 端经同步后是 data:image/...;base64，两端字节因压缩也未必相同；若把原始 url 序列化进
+     * 指纹，同一条带图消息（含 MCP/工具图片）会永远 CONTENT_DIFF（待处理差异清不掉），
+     * 且对账会把 A 端 B 无法访问的 content:// 消息拉回来覆盖 B 端可用的 data URI。
      *
-     * 这里不能按 url 前缀（local/data）区分：A 纯函数无 IO、拿不到本地图片 mime，只有统一
+     * 这里不能按 url 前缀（local/data）区分：纯函数无 IO、拿不到本地图片 mime，只有统一
      * 成单一 token 才能让 A(local) 与 B(data) 指纹相等而收敛。区分不同图片内容由实时
-     * EVENT_USER 通道负责，不依赖指纹驱动全量拉取。其余 part 原样序列化。
+     * 图片通道与对账 externalize 负责，不依赖指纹驱动全量拉取。其余 part 原样序列化。
      */
-    private fun fingerprintParts(parts: List<UIMessagePart>): String = buildString {
-        parts.forEachIndexed { index, part ->
-            append(index).append(':')
-            when (part) {
-                is UIMessagePart.Image -> append("image")
-                else -> append(JsonInstant.encodeToString(UIMessagePart.serializer(), part))
-            }
-            append(';')
-        }
-    }
+    private fun fingerprintParts(parts: List<UIMessagePart>): String =
+        ToolImageSync.normalizePartsForFingerprint(parts)
 
     data class MergeResult(
         val conversation: Conversation,
