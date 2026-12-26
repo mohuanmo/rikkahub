@@ -1,21 +1,21 @@
 {
-  "version": "3.4.0",
-  "publishedAt": "2026-12-19T09:12:11Z",
-  "changelog": "合并上游最新改动（8263ac23）：\n\n- 8263ac23 docs(readme): MIYU's AI 赞助商移到下载章节\n- 73770b62 docs(readme): 新增 MIYU's AI 赞助商\n- f635764d fix(overlay): 修复 RTL 下拖动浮层方向相反并被拖出屏幕\n- dd432520 fix(floating): 用自研悬浮窗替换 FloatingX，修复 Android 10 悬浮窗不显示\n- a257c256 feat(network): 新增强制 HTTP/1.1 选项",
+  "version": "3.4.1",
+  "publishedAt": "2026-12-26T12:03:18Z",
+  "changelog": "合并上游最新改动（87a19190）：\n\n- 87a19190 feat(search): DeepSeek 置顶，不再允许添加 RikkaHub 搜索\n- 9c2afcaa feat(search): 新增 AnySearch 搜索服务\n- ded60289 fix(ui): 修复 diff 含超长行时崩溃\n- d1398671 docs(readme): 更新云彩 AI 和 CheapAI 域名\n- 920ad00c docs: Rust 设计文档迁至 rikkahub-core\n- 3a6ee122 fix(ai): OpenRouter 余额核实超时的 429 自动重试\n- 52656fa1 fix(web): 修复发送后置顶我的消息不生效\n- 3e70c011 chore: bump version to 3.4.1\n- 411cda2c feat(web): 文件夹栏支持滚轮横向滚动，发送后可置顶我的消息\n- 8248807a feat(backup): S3 备份支持自定义存放路径\n- a09e4dc5 fix(db): 数据库报损坏时不再删除库文件，FTS 索引损坏只重建索引\n- 00154fa0 docs: 补充工作区与设备执行、授权及离线恢复方案\n- 1f867245 docs: 记录 Rust Server 迁移方案、消息模型与提供商设计\n- 328d9b7f docs(readme): 更新 MIYU's AI 赞助商描述\n- 7a8a5516 feat(workspace): 文件页支持新建文件夹和多选导入 (#2471)\n",
   "downloads": [
     {
-      "name": "rikkahub-3.4.0-8263ac23-arm64-v8a.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-8263ac23-arm64-v8a.apk",
+      "name": "rikkahub-3.4.1-87a19190-arm64-v8a.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.1-87a19190-arm64-v8a.apk",
       "size": ""
     },
     {
-      "name": "rikkahub-3.4.0-8263ac23-x86_64.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-8263ac23-x86_64.apk",
+      "name": "rikkahub-3.4.1-87a19190-x86_64.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.1-87a19190-x86_64.apk",
       "size": ""
     },
     {
-      "name": "rikkahub-3.4.0-8263ac23-universal.apk",
-      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.0-8263ac23-universal.apk",
+      "name": "rikkahub-3.4.1-87a19190-universal.apk",
+      "url": "https://github.com/mohuanmo/rikkahub/releases/latest/download/rikkahub-3.4.1-87a19190-universal.apk",
       "size": ""
     }
   ]
