@@ -6,9 +6,13 @@ name: Auto Merge Upstream & Release
 #   - 每次发布使用唯一 tag / 产物名（版本 + 上游短 SHA），不覆盖旧 Release
 #   - 版本号跟随上游；更新日志明确列出本次合并的上游提交
 on:
+  # GitHub schedule 为 best-effort，可能漏触发；加密到每 6 小时降低单次漏触发的影响
   schedule:
-    - cron: '0 3 * * *'
+    - cron: '0 */6 * * *'
   workflow_dispatch:
+  # 外部调度兜底入口：平台 schedule 失效时可由外部 cron 主动 POST /dispatches 触发
+  repository_dispatch:
+    types: [auto-merge-upstream]
 
 permissions:
   contents: write

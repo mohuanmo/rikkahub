@@ -152,7 +152,42 @@ def resolve_code_block(ours: list[str], theirs: list[str]) -> list[str]:
     return result
 
 
-def resolve_generic(text: str, path: str) -> tuple[str, bool]:
+def resolve_conversation_repository_block(ours: list[str], theirs: list[str]) -> list[str]:
+    """ConversationRepository 专用冲突块裁决。
+
+    上游 3.4.1 引入 appScope 与 withIndexRecovery，我方引入 syncDeleteReporter 与
+    删除上报。通用按 key 合并会产生两处非法/重复代码：
+    1. 构造参数：我方 syncDeleteReporter 带默认值，若排在 upstream 必填 appScope
+       之前，Kotlin 报「default parameter 后不允许非默认参数」⇒ 必填参数必须前置；
+    2. deleteConversation：保留我方删除上报，FTS 删除只保留上游 withIndexRecovery
+       包裹的那一次，避免裸调用重复执行且绕过索引损坏恢复。
+    """
+    ours_text = "".join(ours)
+    theirs_text = "".join(theirs)
+
+    # 情况 1：构造参数块
+    if "syncDeleteReporter" in ours_text and "appScope" in theirs_text:
+        required = [l for l in theirs if "appScope" in l]
+        optional = [l for l in ours if "syncDeleteReporter" in l]
+        if required and optional:
+            return required + optional
+
+    # 情况 2：FTS 删除 + 删除上报块
+    if "withIndexRecovery" in theirs_text and "deleteConversation" in ours_text:
+        kept = [
+            l for l in ours
+            if not (norm(l) == "messageFtsManager.deleteConversation(conversationId)")
+        ]
+        return kept + list(theirs)
+
+    return resolve_code_block(ours, theirs)
+
+
+def resolve_generic(
+    text: str,
+    path: str,
+    block_resolver=resolve_code_block,
+) -> tuple[str, bool]:
     """解析并裁决带冲突标记的文本。返回(合并后文本, 是否全部自动裁决)。"""
     fully_auto = True
     out: list[str] = []
@@ -172,7 +207,7 @@ def resolve_generic(text: str, path: str) -> tuple[str, bool]:
             break
         ours = text[m.end():mid.start()].splitlines(keepends=True)
         theirs = text[mid.end():end.start()].splitlines(keepends=True)
-        merged = resolve_code_block(ours, theirs)
+        merged = block_resolver(ours, theirs)
         out.extend(merged)
         pos = end.end()
     return "".join(out), fully_auto
@@ -205,6 +240,29 @@ def resolve_strings(ours: str, theirs: str) -> tuple[str, bool]:
         return ours, True
     inject = "\n    <!-- 上游新增（自动合并） -->\n    " + "\n    ".join(additions) + "\n"
     return ours[:idx] + inject + ours[idx:], True
+
+
+def sync_repository_di_args(repo_kt: str, repo_module: str) -> str:
+    """ConversationRepository 主构造参数增减后，自动补齐 RepositoryModule 的 get() 数量。
+
+    上游新增必填依赖（如 appScope）而我方又保留 syncDeleteReporter 时，若 DI 少传一个
+    get()，Koin 构造会直接崩溃。按实际主构造参数个数同步，避免人工漏改。
+    """
+    m = re.search(r"class ConversationRepository\((.*?)\)\s*\{", repo_kt, re.S)
+    if not m:
+        return repo_module
+    args = m.group(1)
+    count = len(re.findall(r"(?m)^\s*(?:private\s+)?val\s+\w+\s*:", args))
+    if count == 0:
+        return repo_module
+    expected = ", ".join(["get()"] * count)
+    lines = repo_module.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if re.match(r"^\s*ConversationRepository\(\s*get\(\)", line):
+            eol = "\n" if line.endswith("\n") else ""
+            lines[i] = f"        ConversationRepository({expected}){eol}"
+            return "".join(lines)
+    return repo_module
 
 
 def main() -> int:
@@ -264,6 +322,8 @@ def main() -> int:
 
         if path.endswith("strings.xml") and ours is not None and theirs is not None:
             merged, ok = resolve_strings(ours, theirs)
+        elif path.endswith("/ConversationRepository.kt"):
+            merged, ok = resolve_generic(worktree_text, path, resolve_conversation_repository_block)
         else:
             merged, ok = resolve_generic(worktree_text, path)
         wt_file.write_text(merged, encoding="utf-8")
@@ -272,6 +332,16 @@ def main() -> int:
             unresolved.append(path)
 
         run(["git", "add", "--", path])
+
+    # DI 参数数量与 ConversationRepository 主构造对齐（上游新增依赖时防止少传 get()）
+    repo_kt = Path("app/src/main/java/me/rerere/rikkahub/data/repository/ConversationRepository.kt")
+    di_kt = Path("app/src/main/java/me/rerere/rikkahub/di/RepositoryModule.kt")
+    if repo_kt.exists() and di_kt.exists():
+        original_di = di_kt.read_text(encoding="utf-8")
+        patched_di = sync_repository_di_args(repo_kt.read_text(encoding="utf-8"), original_di)
+        if patched_di != original_di:
+            di_kt.write_text(patched_di, encoding="utf-8")
+            print("[di-args-sync] RepositoryModule.kt")
 
     # 为所有已裁决文件执行 add（上面每文件已 add，这里兜底）
     run(["git", "add", "-A"])
