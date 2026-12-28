@@ -2,11 +2,13 @@ package me.rerere.rikkahub.data.sync.p2p
 
 import android.util.Log
 import kotlinx.serialization.Serializable
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
@@ -34,6 +36,8 @@ data class ConversationSummaryDto(
     val metaFingerprint: String = "",
     val contentFingerprint: String = "",
     val selectionFingerprint: String = "",
+    /** 语义指纹算法版本：新包为 scu-v2；旧包未写字段时默认空串，触发升级迁移 */
+    val canonVersion: String = "",
 )
 
 @Serializable
@@ -86,6 +90,8 @@ data class ConversationDiffDto(
     val updateAt: Long,
     val nodeCount: Int,
     val totalBytes: Long,
+    /** 对端为旧版指纹格式：需走分块内容合并升级，而非跨算法段落指纹比对 */
+    val legacyFormat: Boolean = false,
 )
 
 /** 段落级摘要：只比指纹，不传正文 */
@@ -172,14 +178,86 @@ class SyncMergeService(
     private val settingsStore: SettingsStore,
     private val status: SyncStatus,
     private val imageResolver: ToolImageSync.ImageUrlResolver = ToolImageSync.ImageUrlResolver { null },
+    private val localMigrationStore: LocalMigrationStore = InMemoryLocalMigrationStore(),
 ) {
+    /** SCU-Sync 语义指纹使用的媒体解析器（复用同一 LRU 缓存，避免重复压缩解码） */
+    private val mediaResolver: MediaTokenResolver = MediaTokenResolver.fromImageResolver(imageResolver)
+    private val migrationMutex = kotlinx.coroutines.sync.Mutex()
+
     private fun selfName(): String {
         val cfg = settingsStore.settingsFlow.value.syncConfig
         return cfg.deviceName.ifBlank { android.os.Build.MODEL }
     }
 
+    /**
+     * 本地无损规范化迁移：
+     * - 上次已「完整」完成（!running && completedVersion == 当前版本 && completedAt > 0）则只读标记直接返回；
+     * - 崩溃中断或存在失败条目视为未完成，下次启动继续补迁；因 normalizeConversation 幂等，
+     *   已迁好的会话 changed=false 不会重复写库，只补未完成部分。
+     */
+    suspend fun ensureLocalMigrated() {
+        migrationMutex.withLock {
+            val existing = localMigrationStore.readLocalMigration()
+            if (!SyncMigrationPolicy.shouldRunLocalMigration(existing)) {
+                // 每次启动都做完成凭证校验（版本一致、非运行中、完成时间有效），不写数据
+                Log.d(TAG, "SCU local migration already complete at ${existing?.completedAt}")
+                return
+            }
+            val now = System.currentTimeMillis()
+            localMigrationStore.writeLocalMigration(
+                MigrationRecord(
+                    attemptVersion = SyncMigrationPolicy.TARGET_VERSION,
+                    completedVersion = existing?.completedVersion.orEmpty().takeIf {
+                        it == SyncMigrationPolicy.TARGET_VERSION
+                    }.orEmpty(),
+                    running = true,
+                    attemptAt = now,
+                    completedAt = 0L,
+                    normalizedCount = existing?.normalizedCount ?: 0,
+                    lastError = "",
+                )
+            )
+            var normalizedCount = 0
+            var failedCount = 0
+            var lastError = ""
+            runCatching {
+                conversationDAO.getAllIds().forEach { idStr ->
+                    runCatching {
+                        val conv = conversationRepo.getConversationById(Uuid.parse(idStr)) ?: return@runCatching
+                        val (normalized, changed) = SyncMigrationPolicy.normalizeConversation(conv)
+                        if (changed) {
+                            conversationRepo.updateConversation(normalized)
+                            normalizedCount++
+                        }
+                    }.onFailure { e ->
+                        failedCount++
+                        lastError = e.message ?: e.javaClass.simpleName
+                    }
+                }
+            }.onFailure { e ->
+                failedCount++
+                lastError = e.message ?: e.javaClass.simpleName
+            }
+            val finishedAt = System.currentTimeMillis()
+            val allOk = failedCount == 0
+            localMigrationStore.writeLocalMigration(
+                MigrationRecord(
+                    attemptVersion = SyncMigrationPolicy.TARGET_VERSION,
+                    completedVersion = if (allOk) SyncMigrationPolicy.TARGET_VERSION else "",
+                    running = false,
+                    attemptAt = now,
+                    completedAt = finishedAt,
+                    normalizedCount = (existing?.normalizedCount ?: 0) + normalizedCount,
+                    lastError = lastError,
+                )
+            )
+            Log.i(TAG, "SCU local migration pass done: normalized=$normalizedCount failed=$failedCount error=$lastError")
+        }
+    }
+
     /** 本机全部对话摘要（体积极小） */
     suspend fun localSummaries(): List<ConversationSummaryDto> = runCatching {
+        ensureLocalMigrated()
         conversationDAO.getAllIds().mapNotNull { id ->
             runCatching {
                 val conv = conversationRepo.getConversationById(Uuid.parse(id)) ?: return@mapNotNull null
@@ -188,14 +266,15 @@ class SyncMergeService(
                     title = conv.title,
                     updateAt = conv.updateAt.toEpochMilli(),
                     createAt = conv.createAt.toEpochMilli(),
-                    fingerprint = ConversationMergeEngine.fingerprint(conv),
+                    fingerprint = SemanticCanonical.stableConversationHash(conv, mediaResolver),
                     nodeCount = conv.messageNodes.size,
                     totalBytes = conv.messageNodes.sumOf { node ->
                         node.messages.sumOf { JsonInstant.encodeToString(it).length }.toLong()
                     },
-                    metaFingerprint = ConversationMergeEngine.metadataFingerprint(conv),
-                    contentFingerprint = ConversationMergeEngine.contentFingerprint(conv),
-                    selectionFingerprint = ConversationMergeEngine.selectionFingerprint(conv),
+                    metaFingerprint = SemanticCanonical.metadataHash(conv),
+                    contentFingerprint = SemanticCanonical.stableContentHash(conv, mediaResolver),
+                    selectionFingerprint = SemanticCanonical.stableSelectionHash(conv),
+                    canonVersion = SemanticCanonical.CANON_VERSION,
                 )
             }.onFailure { Log.w(TAG, "summary failed for $id", it) }.getOrNull()
         }
@@ -203,35 +282,65 @@ class SyncMergeService(
 
     /**
      * 对端把它的摘要发来，本机算出差异。视角：以本机为 SELF。
-     * - MISSING_ON_SELF：对端有、本机没有 → 本机需要拉取对端详情
-     * - MISSING_ON_PEER：本机有、对端没有 → 本机需要推送给对端
+     * - 同版本（scu-v2）：按 SCU 三段指纹精确分类；
+     * - 旧版本对端（canonVersion 为空或不匹配）：不按跨算法指纹判不等，而是走 legacyFormat 分块内容
+     *   升级合并；用 (对端旧指纹, 本端旧式指纹) 基线记录避免每次对账重复搬运。
      */
     suspend fun diffWithRemote(remote: List<ConversationSummaryDto>): List<ConversationDiffDto> {
         val local = localSummaries().associateBy { it.id }
         val remoteMap = remote.associateBy { it.id }
         val diffs = mutableListOf<ConversationDiffDto>()
+        val localLegacyFps = mutableMapOf<String, String>()
 
-        // 对端独有 / 双方都有但指纹不同
+        suspend fun localLegacyFp(id: String): String = localLegacyFps.getOrPut(id) {
+            runCatching {
+                conversationRepo.getConversationById(Uuid.parse(id))?.let { ConversationMergeEngine.fingerprint(it) }.orEmpty()
+            }.getOrDefault("")
+        }
+
         remoteMap.forEach { (id, r) ->
-            val l = local[id]
-            val kind = when {
-                l == null -> DiffKindDto.MISSING_ON_SELF
-                l.fingerprint == r.fingerprint -> DiffKindDto.IN_SYNC
-                // 旧包没有分段指纹，仍按内容差异处理
-                r.metaFingerprint.isEmpty() || r.contentFingerprint.isEmpty() || r.selectionFingerprint.isEmpty() ->
-                    DiffKindDto.CONTENT_DIFF
-                l.contentFingerprint != r.contentFingerprint -> DiffKindDto.CONTENT_DIFF
-                l.metaFingerprint != r.metaFingerprint -> DiffKindDto.META_DIFF
-                l.selectionFingerprint != r.selectionFingerprint -> DiffKindDto.SELECTION_DIFF
-                else -> DiffKindDto.CONTENT_DIFF
+            if (r.canonVersion != SemanticCanonical.CANON_VERSION) {
+                val l = local[id]
+                when {
+                    l == null -> diffs += r.toDiff(DiffKindDto.MISSING_ON_SELF, legacyFormat = true)
+                    else -> {
+                        val curLocalFp = localLegacyFp(id)
+                        val baseline = localMigrationStore.getLegacySyncPair(id)
+                        val unchanged = baseline != null &&
+                            baseline.remoteLegacyFp == r.fingerprint &&
+                            baseline.localLegacyFp == curLocalFp
+                        diffs += if (unchanged) {
+                            r.toDiff(DiffKindDto.IN_SYNC, legacyFormat = true)
+                        } else {
+                            // 旧端有变化或首次升级：按整份内容合并升级（纯并集幂等，不覆盖正文）
+                            r.toDiff(DiffKindDto.CONTENT_DIFF, legacyFormat = true)
+                        }
+                    }
+                }
+            } else {
+                diffs += r.toDiff(classifySummaryPair(local[id], r))
             }
-            diffs += r.toDiff(kind)
         }
         // 本机独有
         local.forEach { (id, l) ->
-            if (id !in remoteMap) diffs += l.toDiff(DiffKindDto.MISSING_ON_PEER)
+            if (id !in remoteMap) {
+                // 缺失推送本身不比对指纹，新旧端通用
+                diffs += l.toDiff(DiffKindDto.MISSING_ON_PEER)
+            }
         }
         return diffs
+    }
+
+    /** 旧端升级分块合并完成后，记录基线指纹，下一轮若双方均无变动则判 IN_SYNC */
+    suspend fun recordLegacySyncBaseline(conversationId: String, remoteLegacyFp: String) {
+        runCatching {
+            val localLegacyFp = conversationRepo.getConversationById(Uuid.parse(conversationId))
+                ?.let { ConversationMergeEngine.fingerprint(it) }.orEmpty()
+            localMigrationStore.putLegacySyncPair(
+                conversationId,
+                LegacySyncPair(remoteLegacyFp = remoteLegacyFp, localLegacyFp = localLegacyFp),
+            )
+        }
     }
 
     /** 本机摘要与对端摘要比对（本机视角），供 SyncClient 决定拉取/推送 */
@@ -290,11 +399,11 @@ class SyncMergeService(
             conv?.tailFirstNodes()?.map { node ->
                 NodeSummaryDto(
                     id = node.id.toString(),
-                    fingerprint = ConversationMergeEngine.fingerprint(node),
+                    fingerprint = SemanticCanonical.nodeStableContentHash(node, mediaResolver) ?: ACTIVE_ONLY_NODE_FP,
                     messageCount = node.messages.size,
                     latestAt = node.latestAt(),
                     selectIndex = node.selectIndex,
-                    selectionFingerprint = ConversationMergeEngine.selectionFingerprint(node),
+                    selectionFingerprint = SemanticCanonical.nodeStableSelectionHash(node).orEmpty(),
                 )
             }.orEmpty()
         )
@@ -309,7 +418,7 @@ class SyncMergeService(
             node?.messages?.sortedByDescending { it.createdAt.toEpochMilli() }?.map { msg ->
                 MessageSummaryDto(
                     id = msg.id.toString(),
-                    fingerprint = ConversationMergeEngine.fingerprint(msg),
+                    fingerprint = SemanticCanonical.messageHash(msg, mediaResolver),
                     createdAt = msg.createdAt.toEpochMilli(),
                     role = msg.role.name,
                     size = JsonInstant.encodeToString(msg.parts).length,
@@ -321,31 +430,13 @@ class SyncMergeService(
 
     /**
      * 生成单对话的稳定消息指纹序列（主动刷新用）。
-     * 按 createdAt 正序、排除尾部活动区（正在生成的助手回复 + 最后一条用户消息），
-     * 避免流式过程中的临时内容导致两端永远对不上。
+     * 采用 SCU-Sync 稳定区规则：只排除「尚未完成的流式助手消息」，
+     * 最后一条已定稿用户消息绝不排除，避免掩盖用户正文差异；
+     * 指纹使用 SemanticCanonical.messageHash，与全局摘要/下钻判定完全同源。
      */
     suspend fun conversationProbe(id: String): ConversationProbe = runCatching {
         val conv = conversationRepo.getConversationById(Uuid.parse(id))
-        val all = conv?.messageNodes.orEmpty().flatMap { node ->
-            node.messages.map { msg ->
-                ProbeMessage(
-                    id = msg.id.toString(),
-                    fingerprint = ConversationMergeEngine.fingerprint(msg),
-                    createdAt = msg.createdAt.toEpochMilli(),
-                    role = msg.role.name,
-                    nodeId = node.id.toString(),
-                    finished = msg.finishedAt != null,
-                )
-            }
-        }.sortedBy { it.createdAt }
-        val stable = ConversationDivergence.stableTail(
-            messages = all,
-            isUnfinishedAssistant = {
-                it.role.equals("ASSISTANT", ignoreCase = true) && !it.finished
-            },
-            isUser = { it.role.equals("USER", ignoreCase = true) },
-        )
-        ConversationProbe(id, stable)
+        ConversationProbe(id, stableProbeMessages(conv, mediaResolver))
     }.onFailure { Log.w(TAG, "conversationProbe failed for $id", it) }
         .getOrDefault(ConversationProbe(id, emptyList()))
 
@@ -385,7 +476,7 @@ class SyncMergeService(
             if (result.changed) conversationRepo.updateConversation(result.conversation)
             result.conversation
         }
-        MergeAck(true, ConversationMergeEngine.fingerprint(merged), true, "meta-merged")
+        MergeAck(true, SemanticCanonical.conversationHash(merged, mediaResolver), true, "meta-merged")
     }.onFailure { Log.w(TAG, "applyMetaPayload failed", it) }
         .getOrDefault(MergeAck(false, "", false, "meta merge failed"))
 
@@ -427,7 +518,7 @@ class SyncMergeService(
             result.conversation
         }
         status.update { s -> s.copy(stats = s.stats.copy(chunksTransferred = s.stats.chunksTransferred + 1)) }
-        MergeAck(true, ConversationMergeEngine.fingerprint(merged), true, "node-merged")
+        MergeAck(true, SemanticCanonical.conversationHash(merged, mediaResolver), true, "node-merged")
     }.onFailure { Log.w(TAG, "applyNodePayload failed", it) }
         .getOrDefault(MergeAck(false, "", false, "node merge failed"))
 
@@ -469,7 +560,7 @@ class SyncMergeService(
             result.conversation
         }
         status.update { s -> s.copy(stats = s.stats.copy(chunksTransferred = s.stats.chunksTransferred + 1)) }
-        MergeAck(true, ConversationMergeEngine.fingerprint(merged), true, "message-merged")
+        MergeAck(true, SemanticCanonical.conversationHash(merged, mediaResolver), true, "message-merged")
     }.onFailure { Log.w(TAG, "applyMessagePayload failed", it) }
         .getOrDefault(MergeAck(false, "", false, "message merge failed"))
 
@@ -519,7 +610,7 @@ class SyncMergeService(
                         lastSyncAt = System.currentTimeMillis(),
                     ))
                 }
-                MergeAck(true, ConversationMergeEngine.fingerprint(merged), true, "merged")
+                MergeAck(true, SemanticCanonical.conversationHash(merged, mediaResolver), true, "merged")
             }
         } catch (e: Exception) {
             Log.e(TAG, "acceptChunk failed", e)
@@ -567,9 +658,9 @@ class SyncMergeService(
         pending.entries.removeIf { now - it.value.createdAt > maxAgeMs }
     }
 
-    private fun ConversationSummaryDto.toDiff(kind: DiffKindDto) = ConversationDiffDto(
+    private fun ConversationSummaryDto.toDiff(kind: DiffKindDto, legacyFormat: Boolean = false) = ConversationDiffDto(
         conversationId = id, title = title, kind = kind, updateAt = updateAt,
-        nodeCount = nodeCount, totalBytes = totalBytes,
+        nodeCount = nodeCount, totalBytes = totalBytes, legacyFormat = legacyFormat,
     )
 
     private fun Conversation.toMeta(device: String) = ConversationMetaDto(
@@ -587,7 +678,7 @@ class SyncMergeService(
         folderId = folderId?.toString().orEmpty(),
         config = config?.let { JsonInstant.encodeToString(it) }.orEmpty(),
         deviceName = device,
-        fingerprint = ConversationMergeEngine.fingerprint(this),
+        fingerprint = SemanticCanonical.conversationHash(this, mediaResolver),
         titleAt = titleAt,
         titleDevice = titleDevice,
     )
@@ -629,6 +720,54 @@ class SyncMergeService(
         },
     )
 }
+
+/** 对端摘要是否属于旧版算法（需走升级迁移，而非 SCU 指纹直接比对） */
+internal fun isLegacySummary(remote: ConversationSummaryDto?): Boolean =
+    remote != null && remote.canonVersion != SemanticCanonical.CANON_VERSION
+
+/** 纯活动流式节点的段落指纹占位：稳定子集为空，两端视为一致，不触发下钻 */
+internal const val ACTIVE_ONLY_NODE_FP = "active-only"
+
+/**
+ * 摘要三段指纹 → 差异分类（SCU-Sync L4/L5 口径，纯函数便于回归测试）。
+ * 稳定区只排除未完成流式助手消息；活动区差异在摘要层视为 IN_SYNC，
+ * 由实时 EVENT_CHUNK 通道负责流式镜像，避免对账反复拉同一段对话。
+ * 对端为旧包（无三段指纹）时仍按 CONTENT_DIFF 走下钻，保证向后兼容。
+ */
+internal fun classifySummaryPair(
+    local: ConversationSummaryDto?,
+    remote: ConversationSummaryDto?,
+): DiffKindDto = when {
+    remote == null -> DiffKindDto.MISSING_ON_PEER
+    local == null -> DiffKindDto.MISSING_ON_SELF
+    local.fingerprint == remote.fingerprint -> DiffKindDto.IN_SYNC
+    remote.metaFingerprint.isEmpty() ||
+        remote.contentFingerprint.isEmpty() ||
+        remote.selectionFingerprint.isEmpty() -> DiffKindDto.CONTENT_DIFF
+    local.contentFingerprint != remote.contentFingerprint -> DiffKindDto.CONTENT_DIFF
+    local.metaFingerprint != remote.metaFingerprint -> DiffKindDto.META_DIFF
+    local.selectionFingerprint != remote.selectionFingerprint -> DiffKindDto.SELECTION_DIFF
+    else -> DiffKindDto.IN_SYNC
+}
+
+/** 主动刷新探针的稳定消息序列：与 SCU-Sync 稳定区完全同源，绝不剔除最后一条用户消息 */
+internal fun stableProbeMessages(
+    conversation: Conversation?,
+    mediaResolver: MediaTokenResolver? = null,
+): List<ProbeMessage> = conversation?.messageNodes.orEmpty().flatMap { node ->
+    node.messages
+        .filterNot { it.role == MessageRole.ASSISTANT && it.finishedAt == null }
+        .map { msg ->
+            ProbeMessage(
+                id = msg.id.toString(),
+                fingerprint = SemanticCanonical.messageHash(msg, mediaResolver),
+                createdAt = msg.createdAt.toEpochMilli(),
+                role = msg.role.name,
+                nodeId = node.id.toString(),
+                finished = msg.finishedAt != null,
+            )
+        }
+}.sortedBy { it.createdAt }
 
 /** 大对话优先传最新尾部；合并引擎会再按消息时间正序排列，所以传输顺序不影响最终顺序 */
 private fun Conversation.tailFirstNodes(): List<MessageNode> =

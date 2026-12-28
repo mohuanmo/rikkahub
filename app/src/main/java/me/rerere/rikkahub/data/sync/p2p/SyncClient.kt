@@ -215,9 +215,9 @@ class SyncClient(
         }
     }
 
-    /** 只把真正待处理的差异暴露给 UI；IN_SYNC 不进入待处理列表 */
+    /** 只把真正待处理的差异暴露给 UI；IN_SYNC 与旧包分块迁移（不走指纹相等）不进入待处理列表 */
     private fun statusDiffs(diffs: List<ConversationDiffDto>): List<SyncStatus.ConversationDiff> =
-        diffs.filter { it.kind != DiffKindDto.IN_SYNC }.map { d ->
+        diffs.filter { it.kind != DiffKindDto.IN_SYNC && !it.legacyFormat }.map { d ->
             SyncStatus.ConversationDiff(
                 conversationId = d.conversationId,
                 title = d.title,
@@ -387,10 +387,7 @@ class SyncClient(
                     "/sync/v2/message", MessagePayloadDto.serializer(),
                 )
                 if (payload != null) {
-                    encPost(
-                        "$baseUrl/merge-message", "/sync/v2/merge-message",
-                        payload, MessagePayloadDto.serializer(), MergeAck.serializer(),
-                    )
+                    mergeService.applyMessagePayload(payload, pairing.peerName)
                 }
             }.onFailure { Log.w(TAG, "refresh pull $id failed: ${it.message}") }
             done++
@@ -715,8 +712,13 @@ class SyncClient(
             // 让对端也知道本机摘要
             encPost("$baseUrl/diff", "/sync/v2/diff", DiffRequestDto(localSummaries), DiffRequestDto.serializer(), DiffResponseDto.serializer())
 
-            // 3) 拉取：先收集每份对话的分块数，UI 才能显示真实总进度
-            val toPull = diffs.filter { it.kind == DiffKindDto.MISSING_ON_SELF }
+            val peerName = pairing.peerName.ifBlank { peer.name }
+
+            // 3) 拉取：MISSING_ON_SELF 按分块拉取并在本机合并（旧版曾误把拉到的块 POST 回对端，本机永远没收到）
+            val toPull = diffs.filter {
+                it.kind == DiffKindDto.MISSING_ON_SELF || (it.legacyFormat && it.kind == DiffKindDto.CONTENT_DIFF)
+            }
+            val legacyIds = diffs.filter { it.legacyFormat }.map { it.conversationId }.toSet()
             val pullPlans = toPull.mapNotNull { d ->
                 val count = encGet(
                     "$baseUrl/chunk-count?id=${d.conversationId}&size=$CHUNK_SIZE",
@@ -729,25 +731,31 @@ class SyncClient(
             if (pullTotal > 0) progress(SyncStatus.SyncPhase.PULL, 0, pullTotal, "准备拉取")
             // 不同对话可并行拉取；同一对话内部按 index 串行，避免同分支 chunks 乱序落库。
             pullPlans.mapLimited(MAX_PARALLEL_SYNC_WORKERS) { (d, count) ->
+                var pullOk = true
                 for (i in 0 until count) {
                     val chunk = encGet(
                         "$baseUrl/chunk?id=${d.conversationId}&index=$i&size=$CHUNK_SIZE",
                         "/sync/v2/chunk", ConversationChunkDto.serializer(),
                     )
-                    val ack = encPost(
-                        "$baseUrl/merge", "/sync/v2/merge",
-                        MergeRequestDto(chunk, selfName()), MergeRequestDto.serializer(), MergeAck.serializer(),
-                    )
+                    val ack = mergeService.acceptChunk(chunk, peerName)
                     if (!ack.ok) {
-                        Log.w(TAG, "merge rejected: ${ack.message}")
+                        pullOk = false
+                        Log.w(TAG, "local merge rejected: ${ack.message}")
                         break
                     }
                     val done = pullDone.incrementAndGet()
                     progress(
                         SyncStatus.SyncPhase.PULL, done, pullTotal, "${d.title} ${i + 1}/$count",
                         stage = "拉取", currentItem = d.title,
-                        activeWorkers = pullPlans.size.coerceAtMost(MAX_PARALLEL_SYNC_WORKERS),
+                        activeWorkers =                     pullPlans.size.coerceAtMost(MAX_PARALLEL_SYNC_WORKERS),
                     )
+                }
+                // 旧版对端：拉完后把本端内容也推回对端做双向并集合并，并记录旧式指纹基线
+                if (pullOk && d.legacyFormat) {
+                    pushWholeConversationChunks(d, baseUrl)
+                    mergeService.recordLegacySyncBaseline(d.conversationId, remoteFingerprintOf(remoteSummaries, d.conversationId))
+                } else if (pullOk && d.conversationId in legacyIds) {
+                    mergeService.recordLegacySyncBaseline(d.conversationId, remoteFingerprintOf(remoteSummaries, d.conversationId))
                 }
             }
 
@@ -781,7 +789,7 @@ class SyncClient(
             // 4.5) 内容不同：逐级下钻，只补真正不同的段落/片段。
             // 三类差异之间互不依赖，用受控并发并行处理不同对话；同一对话内部仍按段/消息串行，
             // 避免并发 merge 同一分支乱序。并发上限用 MAX_PARALLEL_SYNC_WORKERS 保护对端。
-            val toDeep = diffs.filter { it.kind == DiffKindDto.CONTENT_DIFF }
+            val toDeep = diffs.filter { it.kind == DiffKindDto.CONTENT_DIFF && !it.legacyFormat }
             toDeep.mapLimited(MAX_PARALLEL_SYNC_WORKERS) { d ->
                 runCatching { reconcileChangedConversation(d, baseUrl) }
                     .onFailure { Log.w(TAG, "deep reconcile failed: ${d.conversationId}", it) }
@@ -878,10 +886,7 @@ class SyncClient(
                             "$baseUrl/message?id=${d.conversationId}&nodeId=${rn.id}&messageId=${rm.id}",
                             "/sync/v2/message", MessagePayloadDto.serializer(),
                         )
-                        val ack = encPost(
-                            "$baseUrl/merge-message", "/sync/v2/merge-message",
-                            payload, MessagePayloadDto.serializer(), MergeAck.serializer(),
-                        )
+                        val ack = mergeService.applyMessagePayload(payload, localPeerName())
                         if (ack.ok) changed++
                     }
                 }
@@ -903,16 +908,32 @@ class SyncClient(
         }
     }
 
-    /** 仅元数据差异：拉对端 meta 后在本地走 LWW 合并，不触碰正文 */
+    /** 仅元数据差异：拉对端 meta 后在本地走 LWW 合并，不触碰正文（旧实现误发回对端） */
     private suspend fun reconcileMetaDiff(d: ConversationDiffDto, baseUrl: String) {
         val meta = encGet(
             "$baseUrl/meta?id=${d.conversationId}",
             "/sync/v2/meta", ConversationMetaDto.serializer(),
         )
-        encPost(
-            "$baseUrl/meta", "/sync/v2/meta",
-            meta, ConversationMetaDto.serializer(), MergeAck.serializer(),
-        )
+        mergeService.applyMetaPayload(meta, localPeerName())
+    }
+
+    private fun localPeerName(): String = pairingStore.paired()?.peerName.orEmpty()
+
+    private fun remoteFingerprintOf(
+        summaries: List<ConversationSummaryDto>,
+        conversationId: String,
+    ): String = summaries.firstOrNull { it.id == conversationId }?.fingerprint.orEmpty()
+
+    /** 把本机某对话全部 chunks 推给对端做幂等并集合并（用于旧端双向升级） */
+    private suspend fun pushWholeConversationChunks(d: ConversationDiffDto, baseUrl: String) {
+        val count = mergeService.chunkCountOf(d.conversationId, CHUNK_SIZE)
+        for (i in 0 until count) {
+            val chunk = mergeService.chunkOf(d.conversationId, i, CHUNK_SIZE) ?: break
+            encPost(
+                "$baseUrl/merge", "/sync/v2/merge",
+                MergeRequestDto(chunk, selfName()), MergeRequestDto.serializer(), MergeAck.serializer(),
+            )
+        }
     }
 
     /** 仅分支选择差异：按 node 的 selectionFingerprint 找出真正不同的节点，只补这些节点 */
@@ -934,10 +955,7 @@ class SyncClient(
             "$baseUrl/node?id=$conversationId&nodeId=$nodeId",
             "/sync/v2/node", NodePayloadDto.serializer(),
         )
-        val ack = encPost(
-            "$baseUrl/merge-node", "/sync/v2/merge-node",
-            payload, NodePayloadDto.serializer(), MergeAck.serializer(),
-        )
+        val ack = mergeService.applyNodePayload(payload, localPeerName())
         return ack.ok
     }
 

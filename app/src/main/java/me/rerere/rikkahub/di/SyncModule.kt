@@ -61,6 +61,7 @@ val syncModule = module {
             settingsStore = get(),
             status = get(),
             imageResolver = get<me.rerere.rikkahub.data.sync.p2p.SyncImageResolver>(),
+            localMigrationStore = me.rerere.rikkahub.data.sync.p2p.SharedPrefsLocalMigrationStore(context = get()),
         )
     }
 
